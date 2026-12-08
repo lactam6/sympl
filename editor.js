@@ -569,7 +569,7 @@
 
     vaultHashes = plan.hashes;
     vaultDocIds = plan.docIds;
-    return plan.use === "vault" ? vault.state : mirror;
+    return plan.use === "vault" ? NT.vaultSync.keepLocalSelection(vault.state, mirror) : mirror;
   }
 
   // stateName: local (browser) / vault (folder on the PC) / error (cannot connect to the folder)

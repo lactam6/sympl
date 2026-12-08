@@ -7,6 +7,7 @@ const {
   readRecord,
   writeRecord,
   planStartup,
+  keepLocalSelection,
   retryDelay,
   knownHashes,
   savedHashes,
@@ -144,6 +145,7 @@ test("applySaveResult: updated with same content only stores the hash", () => {
   assert.deepEqual(fx, noEffects);
   assert.deepEqual(hashes, { t1: "H" });
   assert.equal(state.documents[0].tabs[0].updatedAt, 1);
+  assert.equal(state.documents[0].updatedAt, 10);
 });
 
 test("applySaveResult: updated with new content replaces it", () => {
@@ -153,6 +155,7 @@ test("applySaveResult: updated with new content replaces it", () => {
   assert.deepEqual(fx, { changed: true, conflictCount: 0, contentChanged: ["t1"], disposedTabIds: [] });
   assert.equal(state.documents[0].tabs[0].content, "new");
   assert.equal(state.documents[0].tabs[0].updatedAt, 101);
+  assert.equal(state.documents[0].updatedAt, 101);
   assert.deepEqual(hashes, { t1: "H" });
 });
 
@@ -328,4 +331,29 @@ test("applySaveResult: a removed document that got a new tab meanwhile is kept",
   assert.deepEqual(fx, noEffects);
   applySaveResult(state, {}, { removedDocuments: ["d1"] }, { ...deps(), submitted: sent });
   assert.deepEqual(state.documents.map((d) => d.id), ["d2"]);
+});
+
+test("keepLocalSelection uses the browser's open document and tabs when the folder has them", () => {
+  const tab = (id) => ({ id, title: id, content: "", createdAt: 1, updatedAt: 1 });
+  const vaultState = {
+    activeDocumentId: "doc-a",
+    documents: [
+      { id: "doc-a", activeTabId: "tab-a1", tabs: [tab("tab-a1"), tab("tab-a2")] },
+      { id: "doc-b", activeTabId: "tab-b1", tabs: [tab("tab-b1")] },
+    ],
+  };
+  const mirror = {
+    activeDocumentId: "doc-b",
+    documents: [
+      { id: "doc-a", activeTabId: "tab-a2", tabs: [] },
+      { id: "doc-b", activeTabId: "tab-gone", tabs: [] },
+    ],
+  };
+  const state = keepLocalSelection(vaultState, mirror);
+  assert.equal(state.activeDocumentId, "doc-b");
+  assert.equal(state.documents[0].activeTabId, "tab-a2");
+  assert.equal(state.documents[1].activeTabId, "tab-b1");
+
+  // A document missing from the folder leaves the folder's value
+  assert.equal(keepLocalSelection(state, { activeDocumentId: "doc-x", documents: [] }).activeDocumentId, "doc-b");
 });
