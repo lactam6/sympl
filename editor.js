@@ -5,6 +5,7 @@
   const VALIDATION_OWNER = "yaml-notes";
   const YAML_LANGUAGE_ID = "yaml-notes";
   const RAIL_PREF_KEY = "yamlNotes.railCollapsed";
+  const DRAWER_PREF_KEY = "yamlNotes.drawerOpen";
   // Time from the last edit until saving. Kept long so Vault sync and typing do not collide
   const SAVE_DELAY = 10000;
   const VALIDATION_DELAY = 320;
@@ -151,6 +152,9 @@
 
   // Screen
   let railCollapsed = false;
+  // The drawer's last chosen state on a narrow screen. Kept while the drawer is
+  // closed for a moment (opening a document, going wide)
+  let preferredDrawerOpen = false;
 
   // Sync with the folder
   const vaultClient = globalThis.YamlNotesVault;
@@ -234,6 +238,8 @@
   try {
     railCollapsed =
       globalThis.localStorage?.getItem(RAIL_PREF_KEY) === "1";
+    preferredDrawerOpen =
+      globalThis.localStorage?.getItem(DRAWER_PREF_KEY) === "1";
   } catch (error) {
     // Works with default state even if the setting cannot be read
     NT.reportError(error, { boundary: "editor.settings.layout", level: "warn" });
@@ -693,7 +699,7 @@
     revision += 1;
     savedRevision = revision;
     vaultDirty = false;
-    renderRail();
+    renderRail({ immediate: !preserveTabs });
     renderWorkspace();
     applyView();
     setSaveStatus("saved");
@@ -1104,7 +1110,7 @@
   // Drawer rendering (ui/rail.js). Open/close memory and search filtering are delegated;
   // this passes in the current state and actions (open, menu)
   const rail = NT.rail.create({
-    els: { docList: els.docList, railEmpty: els.railEmpty, docSearch: els.docSearch },
+    els: { docList: els.docList, railEmpty: els.railEmpty, docSearch: els.docSearch, docRail: els.docRail },
     t,
     icon,
     relativeTime,
@@ -1115,9 +1121,21 @@
     openDocument,
     openDocumentMenu,
     openTabMenu,
+    isVisible: railIsVisible,
+    onShown: () => {
+      if (compactQuery.matches && isDrawerOpen() && !els.docRail.contains(document.activeElement)) {
+        focusOpenedDrawer();
+      }
+    },
   });
   // Called often, so keep the name usable as before
-  const renderRail = () => rail.render();
+  const renderRail = (options) => rail.render(options);
+
+  function railIsVisible() {
+    return compactQuery.matches
+      ? els.app.dataset.view !== "doc" || isDrawerOpen()
+      : els.app.dataset.rail !== "closed";
+  }
 
   /* ---------- Tabs ---------- */
 
@@ -1338,6 +1356,8 @@
       imageZones.schedule();
     }
     if (doc.id === state.activeDocumentId) tabSearch.refresh();
+    // The edit makes this document the latest, which can move its row
+    rail.refreshAfterEdit(doc);
   }
 
   function disposeTabModel(tabId) {
@@ -1819,23 +1839,14 @@
       !compactQuery.matches && railCollapsed && Boolean(doc);
     els.app.dataset.rail = collapsed ? "closed" : "open";
     updateRailToggle();
+    rail.setVisible();
   }
 
   function setRailCollapsed(collapsed, { persist = true } = {}) {
     const hadFocus = els.docRail.contains(document.activeElement);
     railCollapsed = collapsed;
 
-    if (persist) {
-      try {
-        globalThis.localStorage?.setItem(
-          RAIL_PREF_KEY,
-          collapsed ? "1" : "0"
-        );
-      } catch (error) {
-        // Toggle the display even if the setting cannot be saved
-        NT.reportError(error, { boundary: "editor.settings.layout", level: "warn" });
-      }
-    }
+    if (persist) saveLayoutPreference(RAIL_PREF_KEY, collapsed);
 
     // Animate only when toggled by button (after a reload it is shown already closed)
     els.app.dataset.railMotion = "on";
@@ -1846,31 +1857,63 @@
     }
   }
 
-  function openDrawer() {
+  function saveLayoutPreference(key, enabled) {
+    try {
+      globalThis.localStorage?.setItem(key, enabled ? "1" : "0");
+    } catch (error) {
+      // Toggle the display even if the setting cannot be saved
+      NT.reportError(error, { boundary: "editor.settings.layout", level: "warn" });
+    }
+  }
+
+  // persist: remember the state for the next visit (false when reopening it on load)
+  function openDrawer({ persist = true } = {}) {
     if (!compactQuery.matches || !getActiveDoc() || isDrawerOpen()) return;
 
+    if (persist) {
+      preferredDrawerOpen = true;
+      saveLayoutPreference(DRAWER_PREF_KEY, true);
+    }
     els.app.dataset.drawer = "open";
     els.workspace.inert = true;
     updateRailToggle();
+    rail.setVisible();
 
-    requestAnimationFrame(() => {
-      const activeRow = els.docList.querySelector(
-        '.doc-row[aria-current="true"]'
-      );
-      if (activeRow) {
-        activeRow.focus();
-      } else {
-        els.docSearch.focus();
-      }
-    });
+    requestAnimationFrame(focusOpenedDrawer);
   }
 
-  function closeDrawer({ restoreFocus = true } = {}) {
+  // Focus the current document's row, or the search while the rows still wait
+  // or slide (focusing a moving row would scroll to where it is mid-slide)
+  function focusOpenedDrawer() {
+    if (!compactQuery.matches || !isDrawerOpen()) return;
+    if (rail.isPending()) {
+      if (!els.docRail.contains(document.activeElement)) els.docSearch.focus({ preventScroll: true });
+      return;
+    }
+    const activeRow = els.docList.querySelector('.doc-row[aria-current="true"]');
+    if (activeRow && !rail.isMoving()) {
+      activeRow.focus();
+      return;
+    }
+    const rowBounds = activeRow?.getBoundingClientRect();
+    const listBounds = els.docList.getBoundingClientRect();
+    const visibleRow = rowBounds && rowBounds.top >= listBounds.top && rowBounds.bottom <= listBounds.bottom;
+    (visibleRow ? activeRow : els.docSearch).focus({ preventScroll: true });
+  }
+
+  // A close that only makes room (opening a document, going wide) keeps the
+  // chosen state; persist defaults to restoreFocus, which only a user's close sets
+  function closeDrawer({ restoreFocus = true, persist = restoreFocus } = {}) {
     if (!isDrawerOpen()) return;
 
+    if (persist) {
+      preferredDrawerOpen = false;
+      saveLayoutPreference(DRAWER_PREF_KEY, false);
+    }
     els.app.dataset.drawer = "closed";
     els.workspace.inert = false;
     updateRailToggle();
+    rail.setVisible();
 
     if (restoreFocus && compactQuery.matches && getActiveDoc()) {
       els.toggleRail.focus();
@@ -2593,6 +2636,8 @@
     compactQuery.addEventListener("change", () => {
       if (!compactQuery.matches) {
         closeDrawer({ restoreFocus: false });
+      } else if (preferredDrawerOpen) {
+        openDrawer({ persist: false });
       } else if (
         getActiveDoc() &&
         els.docRail.contains(document.activeElement)
@@ -2909,6 +2954,7 @@
     bindStaticEvents();
     renderRail();
     renderWorkspace();
+    if (preferredDrawerOpen) openDrawer({ persist: false });
     applyView();
     startVaultSync();
 
@@ -2939,7 +2985,9 @@
       applyView();
 
       if (getActiveDoc()) {
-        requestAnimationFrame(() => editor?.focus());
+        requestAnimationFrame(() => {
+          if (!isDrawerOpen()) editor?.focus();
+        });
       }
     } catch (error) {
       NT.reportError(error, { boundary: "editor.monaco" });
