@@ -199,39 +199,40 @@
             <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
           </button>
           <div class="app-bar-field">
-            <input
-              type="text"
-              class="doc-title"
-              id="doc-title"
-              data-i18n-attr="aria-label:doc.titleLabel; title:doc.titleHint"
-              maxlength="120"
-              autocomplete="off"
-              spellcheck="false"
-            >
+            <div class="doc-title-viewport">
+              <input
+                type="text"
+                class="doc-title"
+                id="doc-title"
+                data-i18n-attr="aria-label:doc.titleLabel; title:doc.titleHint"
+                maxlength="120"
+                autocomplete="off"
+                spellcheck="false"
+              >
+            </div>
             <form class="tab-search" id="tab-search" role="search" data-i18n-attr="aria-label:search.toggle" inert>
-              <input type="text" class="tab-search-input" id="tab-search-input" data-i18n-attr="aria-label:search.inputLabel; placeholder:search.placeholder" autocomplete="off" spellcheck="false">
-              <button type="button" class="search-clear" id="tab-search-clear" data-i18n-attr="aria-label:search.clear; title:search.clear" hidden>
-                <svg class="icon" aria-hidden="true"><use href="#i-clear"/></svg>
-              </button>
-              <button type="button" class="tab-search-count" id="toggle-tab-search-results" data-i18n-attr="aria-label:search.showResults" aria-controls="tab-search-panel" aria-expanded="false" hidden>
-                <span id="tab-search-count" role="status"></span>
-              </button>
-              <button type="button" class="icon-btn tab-search-prev" id="tab-search-prev" data-i18n-attr="aria-label:search.prev; title:search.prevHint" disabled>
-                <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
-              </button>
-              <button type="submit" class="icon-btn" id="tab-search-next" data-i18n-attr="aria-label:search.next; title:search.nextHint" disabled>
-                <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
-              </button>
+              <div class="tab-search-viewport">
+                <div class="tab-search-field">
+                  <input type="text" class="tab-search-input" id="tab-search-input" data-i18n-attr="aria-label:search.inputLabel; placeholder:search.placeholder" autocomplete="off" spellcheck="false">
+                  <button type="button" class="tab-search-count" id="toggle-tab-search-results" data-i18n-attr="aria-label:search.showResults" aria-controls="tab-search-panel" aria-expanded="false" hidden>
+                    <span id="tab-search-count" role="status"></span>
+                  </button>
+                  <button type="button" class="search-clear" id="tab-search-clear" data-i18n-attr="aria-label:search.clear; title:search.clear" hidden>
+                    <svg class="icon" aria-hidden="true"><use href="#i-clear"/></svg>
+                  </button>
+                  <button type="button" class="icon-btn tab-search-prev" id="tab-search-prev" data-i18n-attr="aria-label:search.prev; title:search.prevHint" disabled>
+                    <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
+                  </button>
+                  <button type="submit" class="icon-btn" id="tab-search-next" data-i18n-attr="aria-label:search.next; title:search.nextHint" disabled>
+                    <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
+                  </button>
+                </div>
+              </div>
               <div class="tab-search-panel" id="tab-search-panel" hidden>
                 <p class="tab-search-empty" id="tab-search-empty" data-i18n="search.empty" hidden></p>
                 <div class="tab-search-result-tabs" id="tab-search-result-tabs" role="tablist" data-i18n-attr="aria-label:search.matchingTabs" hidden></div>
                 <div class="tab-search-result-pane" id="tab-search-result-pane" role="tabpanel" hidden>
                   <ul class="tab-search-results" id="tab-search-results" data-i18n-attr="aria-label:search.results"></ul>
-                  <div class="tab-search-pages" id="tab-search-pages" hidden>
-                    <button type="button" class="text-btn" id="tab-search-page-prev" data-i18n="search.pagePrev"></button>
-                    <span id="tab-search-page-number"></span>
-                    <button type="button" class="text-btn" id="tab-search-page-next" data-i18n="search.pageNext"></button>
-                  </div>
                 </div>
               </div>
             </form>

@@ -1,29 +1,34 @@
 /*
  * Cross-tab search: the search box in the header, its result panel (tabs of
- * matches, paged results), and the highlights in the Monaco editor.
- * The decisions (matching, paging, labels, the highlight cap) are in
+ * matches, scrollable results), and the highlights in the Monaco editor.
+ * The decisions (matching, labels, the highlight cap) are in
  * lib/tab-search.js; this file applies them to the page and to Monaco.
  *
  * Classic script, after lib/tab-search.js. Looks up its own elements by id.
  * Monaco is created later than the search, so the editor calls
  * attachEditor() from createEditor.
  *
- * A jump (↑↓, Enter, a click on a result) keeps the result panel open; it
- * closes with Esc, ⌘F in the search, a click outside it, or its button.
- * Keys in the search box: ↑↓ jump to the previous / next match at once and
- * start "choosing a result" (data-browsing on the form, no text cursor
- * shown). While choosing, ← → change the tab of results and jump to its first
- * match. Typing, Backspace, a click in the box or leaving it goes back to the
- * text. The focus stays in the box all along, so Japanese input is not
- * disturbed. ⌘F opens the search, and closes it (back to the editor) when
- * pressed in it.
+ * Choosing a result in the panel (↑↓ in the list, ← → to another tab of
+ * results) also moves the editor behind it to that match, with the panel left
+ * open. Deciding on a match (Enter in the box or on a result, a click on a
+ * result) jumps there and closes the panel. Esc, ⌘F, an outside click, or its
+ * button also closes it. ↓ in the search box focuses the selected result (or
+ * the first); ↑ goes back from the results to the tab of results, then to the
+ * box. While focus is in the box, the list shows no selection frame. While
+ * choosing from the box (data-browsing on the form, no text cursor shown),
+ * ← → change the tab of results and jump to its first match. Typing,
+ * Backspace, a click in the box or leaving it goes back to the text.
+ * ⌘F opens the search, and closes it (back to the editor) when pressed in it.
  *
- * The result panel lies over the top of the editor. While it is open, a jump
- * puts the match in the middle of the part below the panel, and an empty zone
- * above line 1 (as tall as the panel covers) lets the first lines scroll down
- * there too. Adding or removing the zone moves the scroll position by the
- * same amount, so nothing on screen moves (Monaco's find widget does the same
- * with find.addExtraSpaceOnTop).
+ * The result panel overlays the editor without changing its scroll position.
+ * A jump made while the panel is open puts the match line right below the
+ * panel, and it stays there when the panel closes.
+ *
+ * The list scrolls through every match of the tab, but rows are built in
+ * batches (logic.RESULT_BATCH): the first batch when the list is drawn, the
+ * next when the scroll nears the end, and up to a row whenever it is chosen.
+ * A one-letter query can match thousands of times; building them all on each
+ * keystroke would stall typing.
  *
  * NT.tabSearch.create(deps) returns { setOpen, refresh, renderHighlights,
  * attachEditor, bindEvents, handleFindShortcut }.
@@ -38,9 +43,7 @@
 
   const NT = (root.NT = root.NT || {});
   const logic = NT.tabSearch;
-  // ⌘ / Ctrl / Alt not held (Shift does not matter)
-  const noAltMod = (event) => ["", "Shift"].includes(NT.ui.modifiers(event));
-  // Keys that alone do not go back to text input
+  // Keys that, pressed alone, do not return the box to typing
   const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Enter", "Escape", "ArrowUp", "ArrowDown", "Tab"]);
 
   function create(deps) {
@@ -58,26 +61,25 @@
       tabSearchResultTabs: $("tab-search-result-tabs"),
       tabSearchResultPane: $("tab-search-result-pane"),
       tabSearchResults: $("tab-search-results"),
-      tabSearchPages: $("tab-search-pages"),
-      tabSearchPagePrev: $("tab-search-page-prev"),
-      tabSearchPageNext: $("tab-search-page-next"),
-      tabSearchPageNumber: $("tab-search-page-number"),
       toggleTabSearch: $("toggle-tab-search"),
     };
 
     let tabSearchMatches = [];
     let tabSearchIndex = -1;
     let tabSearchSnapshot = null;
-    let tabSearchPage = 0;
     let tabSearchResultTabId = null;
+    let resumeResultNavigation = false;
     let tabSearchPanelOpen = false;
     let tabSearchRenderedTabs = null;
-    let tabSearchRenderedPage = null;
+    let tabSearchRenderedResults = null;
     let tabSearchDecorations = null;
-    // Choosing a result with ↑↓ (← → change the result tab)
+    let stopResultCarousel;
+    let resultScrollFrame;
+    const tabHighlightResize = new ResizeObserver(updateTabHighlight);
+    let framedResult = null;
+    const resultFrameResize = new ResizeObserver(updateResultFrame);
+    // Choosing results with ↑↓ (← → change the tab of results)
     let browsing = false;
-    // Empty space added above line 1, as tall as the list covers ({ id, height })
-    let topSpace = null;
 
     function setBrowsing(on) {
       browsing = on;
@@ -93,31 +95,42 @@
       els.toggleTabSearch.title = els.toggleTabSearch.getAttribute("aria-label");
       els.tabSearch.inert = !open;
       els.docTitle.inert = open;
-      tabSearchMatches = [];
-      tabSearchIndex = -1;
-      tabSearchSnapshot = null;
-      tabSearchPage = 0;
-      tabSearchResultTabId = null;
+      if (!resumeResultNavigation) {
+        tabSearchMatches = [];
+        tabSearchIndex = -1;
+        tabSearchSnapshot = null;
+        tabSearchResultTabId = null;
+      }
       tabSearchPanelOpen = open;
       tabSearchRenderedTabs = null;
-      tabSearchRenderedPage = null;
+      tabSearchRenderedResults = null;
+      stopResultCarousel?.();
+      if (!open) {
+        tabHighlightResize.disconnect();
+        trackResultFrame(null);
+      }
       setBrowsing(false);
       if (open) {
+        tabSearchResultTabId = deps.getActiveTab()?.id ?? null;
         refreshTabSearch();
-        els.tabSearchInput.focus();
-        els.tabSearchInput.select();
+        if (!revealSelectedResultTab({ focus: true })) {
+          els.tabSearchInput.focus({ preventScroll: true });
+          els.tabSearchInput.select();
+        }
       } else if (restoreFocus) {
         els.toggleTabSearch.focus();
       }
       if (!open) tabSearchDecorations?.clear();
-      syncTopSpace();
     }
 
     function refreshTabSearch({ reset = false } = {}) {
       if (els.tabSearch.inert) return;
       const activeTabId = deps.getActiveTab()?.id;
       const previous = tabSearchMatches[tabSearchIndex];
-      if (reset || previous?.tabId !== activeTabId) tabSearchIndex = -1;
+      if (reset || previous?.tabId !== activeTabId) {
+        tabSearchIndex = -1;
+        resumeResultNavigation = false;
+      }
 
       const query = els.tabSearchInput.value;
       const tabs = deps.getActiveDoc()?.tabs ?? [];
@@ -126,7 +139,6 @@
         return;
       }
       tabSearchSnapshot = logic.makeSnapshot(query, tabs);
-      if (reset) tabSearchPage = 0;
 
       const matches = logic.findMatches(tabSearchSnapshot);
       tabSearchMatches = matches;
@@ -134,17 +146,17 @@
       renderTabSearchCount();
     }
 
-    function renderTabSearchCount() {
+    function renderTabSearchCount(direction) {
       const total = tabSearchMatches.length;
       const label = logic.countLabel(total, tabSearchIndex, Boolean(els.tabSearchInput.value));
       if (els.tabSearchCount.textContent !== label) els.tabSearchCount.textContent = label;
       els.tabSearchPrev.disabled = !total || !deps.getEditor();
       els.tabSearchNext.disabled = !total || !deps.getEditor();
-      renderTabSearchPanel();
+      renderTabSearchPanel(direction);
       renderTabSearchHighlights();
     }
 
-    function renderTabSearchPanel() {
+    function renderTabSearchPanel(direction) {
       const hasQuery = Boolean(els.tabSearchInput.value);
       els.toggleTabSearchResults.hidden = !hasQuery;
       els.tabSearchPanel.hidden = !hasQuery || !tabSearchPanelOpen;
@@ -152,55 +164,212 @@
       els.toggleTabSearchResults.setAttribute(
         "aria-label", els.tabSearchPanel.hidden ? t("search.showResults") : t("search.hideResults")
       );
-      if (els.tabSearchPanel.hidden) return;
+      if (els.tabSearchPanel.hidden) {
+        stopResultCarousel?.();
+        trackResultFrame(null);
+        return;
+      }
 
       const groups = tabSearchSnapshot.groups;
       let tabIndex = groups.findIndex(({ tab }) => tab.id === tabSearchResultTabId);
       if (tabIndex === -1) {
         tabIndex = Math.max(0, groups.findIndex(({ tab }) => tab.id === deps.getActiveTab()?.id));
         tabSearchResultTabId = groups[tabIndex]?.tab.id ?? null;
-        tabSearchPage = 0;
       }
 
       els.tabSearchEmpty.hidden = groups.length > 0;
       els.tabSearchResultTabs.hidden = !groups.length;
       els.tabSearchResultPane.hidden = !groups.length;
-      if (!groups.length) return;
+      if (!groups.length) {
+        stopResultCarousel?.();
+        trackResultFrame(null);
+        return;
+      }
 
       renderTabSearchResultTabs(groups, tabIndex);
       const group = groups[tabIndex];
-      const pageCount = logic.pageCount(group);
-      tabSearchPage = logic.clampPage(tabSearchPage, pageCount);
-      els.tabSearchPages.hidden = pageCount < 2;
-      els.tabSearchPageNumber.textContent = `${tabSearchPage + 1}/${pageCount}`;
-      els.tabSearchPagePrev.setAttribute("aria-disabled", String(tabSearchPage === 0));
-      els.tabSearchPageNext.setAttribute("aria-disabled", String(tabSearchPage >= pageCount - 1));
-
       if (
-        tabSearchRenderedPage?.snapshot !== tabSearchSnapshot ||
-        tabSearchRenderedPage?.tabIndex !== tabIndex ||
-        tabSearchRenderedPage?.page !== tabSearchPage
+        tabSearchRenderedResults?.snapshot !== tabSearchSnapshot ||
+        tabSearchRenderedResults?.tabIndex !== tabIndex
       ) {
-        const fragment = document.createDocumentFragment();
-        const start = group.start + tabSearchPage * logic.PAGE_SIZE;
-        const end = Math.min(start + logic.PAGE_SIZE, group.end);
-        for (let index = start; index < end; index++) {
-          fragment.append(buildTabSearchResult(tabSearchMatches[index], index));
+        const previous = tabSearchRenderedResults;
+        stopResultCarousel?.();
+        const results = els.tabSearchResults;
+        const style = getComputedStyle(results);
+        const duration = parseFloat(style.getPropertyValue("--md-sys-motion-duration-short4"));
+        const switchingTabs = previous?.snapshot === tabSearchSnapshot;
+        if (duration && switchingTabs) {
+          slideResultLists(direction ?? Math.sign(tabIndex - previous.tabIndex), duration, style);
         }
-        els.tabSearchResults.replaceChildren(fragment);
-        els.tabSearchResults.scrollTop = 0;
-        tabSearchRenderedPage = { snapshot: tabSearchSnapshot, tabIndex, page: tabSearchPage };
+        if (!switchingTabs) trackResultFrame(null);
+        els.tabSearchResults.replaceChildren();
+        els.tabSearchResults.scrollTo({ top: 0, behavior: "instant" });
+        tabSearchRenderedResults = { snapshot: tabSearchSnapshot, tabIndex, group, end: group.start };
+        renderResultsUpTo(group.start + logic.RESULT_BATCH - 1);
       }
+      // The chosen match may lie past the rows built so far
+      if (tabSearchIndex >= group.start && tabSearchIndex < group.end) renderResultsUpTo(tabSearchIndex);
 
+      let currentResult = null;
       for (const button of els.tabSearchResults.querySelectorAll("button")) {
         button.disabled = !deps.getEditor();
-        if (Number(button.dataset.resultIndex) === tabSearchIndex) button.setAttribute("aria-current", "true");
-        else button.removeAttribute("aria-current");
+        if (Number(button.dataset.resultIndex) === tabSearchIndex) {
+          button.setAttribute("aria-current", "true");
+          currentResult = button;
+        } else {
+          button.removeAttribute("aria-current");
+        }
+      }
+      // No frame in the list while focus is in the search box
+      trackResultFrame(document.activeElement === els.tabSearchInput ? null : currentResult);
+    }
+
+    // Build result rows up to index (inclusive) within the shown tab of results.
+    // Rows already built stay; new ones are appended in order
+    function renderResultsUpTo(index) {
+      const rendered = tabSearchRenderedResults;
+      if (!rendered) return;
+      const end = Math.min(rendered.group.end, index + 1);
+      if (end <= rendered.end) return;
+      const fragment = document.createDocumentFragment();
+      for (let i = rendered.end; i < end; i++) {
+        const row = buildTabSearchResult(tabSearchMatches[i], i);
+        row.firstChild.disabled = !deps.getEditor();
+        fragment.append(row);
+      }
+      els.tabSearchResults.append(fragment);
+      rendered.end = end;
+    }
+
+    // Near the end of the built rows, build the next batch
+    function renderMoreResults() {
+      const rendered = tabSearchRenderedResults;
+      const list = els.tabSearchResults;
+      if (!rendered || rendered.end >= rendered.group.end) return;
+      if (list.scrollTop + list.clientHeight * 2 < list.scrollHeight) return;
+      renderResultsUpTo(rendered.end + logic.RESULT_BATCH - 1);
+    }
+
+    function trackResultFrame(button) {
+      if (button === framedResult) return;
+      const results = els.tabSearchResults;
+      const canSlide = Boolean(framedResult);
+      els.tabSearchResultPane.toggleAttribute("data-current-result", Boolean(button));
+      cancelAnimationFrame(resultScrollFrame);
+      resultScrollFrame = undefined;
+      resultFrameResize.disconnect();
+      framedResult = button;
+      if (!button) return;
+      moveResultFrame(canSlide);
+      resultFrameResize.observe(button);
+      resultFrameResize.observe(results);
+    }
+
+    function updateResultFrame() {
+      if (!resultScrollFrame && framedResult?.offsetHeight) {
+        const top = framedResult.offsetTop - els.tabSearchResults.scrollTop;
+        setResultFrameGeometry(top, framedResult.offsetHeight);
       }
     }
 
+    function setResultFrameGeometry(top, height) {
+      const frame = els.tabSearchResultPane.style;
+      frame.setProperty("--result-frame-top", `${top}px`);
+      frame.setProperty("--result-frame-height", `${height}px`);
+      frame.setProperty("--result-frame-left", `${framedResult.offsetLeft}px`);
+      frame.setProperty("--result-frame-width", `${framedResult.offsetWidth}px`);
+    }
+
+    function moveResultFrame(animate) {
+      if (!framedResult?.offsetHeight) return;
+      const results = els.tabSearchResults;
+      const style = getComputedStyle(els.tabSearchResultPane);
+      const duration = parseFloat(style.getPropertyValue("--md-sys-motion-duration-short4"));
+      const top = framedResult.offsetTop;
+      const height = framedResult.offsetHeight;
+      const viewportHeight = results.clientHeight;
+      const center = top + (height - viewportHeight) / 2;
+      const targetScroll = Math.max(0, Math.min(center, results.scrollHeight - viewportHeight));
+      const previousTop = parseFloat(style.getPropertyValue("--result-frame-top"));
+      const targetTop = top - targetScroll;
+      const startTop = Number.isFinite(previousTop) ? previousTop : targetTop;
+      const startHeight = parseFloat(style.getPropertyValue("--result-frame-height")) || height;
+      const startScroll = results.scrollTop;
+      function update(progress) {
+        results.scrollTo({ top: startScroll + (targetScroll - startScroll) * progress, behavior: "instant" });
+        setResultFrameGeometry(
+          startTop + (targetTop - startTop) * progress,
+          startHeight + (height - startHeight) * progress
+        );
+      }
+      if (!animate || !duration) {
+        update(1);
+        return;
+      }
+      const start = performance.now();
+      function tick(now) {
+        const time = Math.max(0, Math.min(1, (now - start) / duration));
+        update(1 - (1 - time) ** 3);
+        resultScrollFrame = time < 1 ? requestAnimationFrame(tick) : undefined;
+        if (time === 1 && (framedResult.offsetTop !== top || framedResult.offsetHeight !== height ||
+            results.clientHeight !== viewportHeight)) {
+          updateResultFrame();
+        }
+      }
+      resultScrollFrame = requestAnimationFrame(tick);
+    }
+
+    function stopResultScroll() {
+      if (!resultScrollFrame || !framedResult) return;
+      cancelAnimationFrame(resultScrollFrame);
+      resultScrollFrame = undefined;
+      updateResultFrame();
+    }
+
+    function slideResultLists(direction, duration, style) {
+      const results = els.tabSearchResults;
+      const scrollTop = results.scrollTop;
+      const outgoing = results.cloneNode(true);
+      outgoing.removeAttribute("id");
+      outgoing.inert = true;
+      outgoing.classList.add("tab-search-results-outgoing");
+      outgoing.style.height = `${results.clientHeight}px`;
+      results.before(outgoing);
+      outgoing.scrollTo({ top: scrollTop, behavior: "instant" });
+      const options = {
+        duration,
+        easing: style.getPropertyValue("--md-sys-motion-easing-emphasized-decelerate").trim(),
+      };
+      const exit = outgoing.animate(
+        [{ transform: "none" }, { transform: `translateX(${direction * -100}%)` }],
+        options
+      );
+      const enter = results.animate(
+        [{ transform: `translateX(${direction * 100}%)` }, { transform: "none" }],
+        options
+      );
+      function stop() {
+        outgoing.remove();
+        exit.cancel();
+        enter.cancel();
+        if (stopResultCarousel === stop) stopResultCarousel = undefined;
+      }
+      stopResultCarousel = stop;
+      enter.finished.then(stop, stop);
+    }
+
+    function updateTabHighlight() {
+      const tabs = els.tabSearchResultTabs;
+      const selected = tabs.querySelector('[aria-selected="true"]');
+      if (!selected?.offsetWidth) return;
+      tabs.style.setProperty("--tab-highlight-left", `${selected.offsetLeft}px`);
+      tabs.style.setProperty("--tab-highlight-width", `${selected.offsetWidth}px`);
+    }
+
     function renderTabSearchResultTabs(groups, tabIndex) {
-      if (tabSearchRenderedTabs !== tabSearchSnapshot) {
+      const rebuild = tabSearchRenderedTabs !== tabSearchSnapshot;
+      const tabs = els.tabSearchResultTabs;
+      if (rebuild) {
         const fragment = document.createDocumentFragment();
         groups.forEach(({ tab, start, end }, index) => {
           const button = document.createElement("button");
@@ -220,10 +389,13 @@
           button.append(title, badge);
           fragment.append(button);
         });
-        els.tabSearchResultTabs.replaceChildren(fragment);
+        tabs.replaceChildren(fragment);
         tabSearchRenderedTabs = tabSearchSnapshot;
+        tabHighlightResize.disconnect();
+        for (const button of tabs.children) tabHighlightResize.observe(button);
+        tabs.removeAttribute("data-highlight-motion");
       }
-      const buttons = els.tabSearchResultTabs.children;
+      const buttons = tabs.children;
       for (let index = 0; index < buttons.length; index++) {
         const selected = index === tabIndex;
         buttons[index].tabIndex = selected ? 0 : -1;
@@ -231,29 +403,42 @@
       }
       const current = buttons[tabIndex];
       els.tabSearchResultPane.setAttribute("aria-labelledby", current.id);
+      if (!rebuild) tabs.setAttribute("data-highlight-motion", "");
+      updateTabHighlight();
+      if (rebuild) revealSelectedResultTab({ behavior: "instant" });
     }
 
-    function selectTabSearchResultTab(index, { focus = false } = {}) {
+    function selectTabSearchResultTab(index, { focus = false, direction } = {}) {
       const group = tabSearchSnapshot.groups[index];
       if (!group) return;
       if (tabSearchResultTabId !== group.tab.id) {
         tabSearchResultTabId = group.tab.id;
-        tabSearchPage = 0;
-        renderTabSearchPanel();
+        resumeResultNavigation = false;
+        if (framedResult) {
+          tabSearchIndex = group.start;
+          renderTabSearchCount(direction);
+        } else {
+          renderTabSearchPanel(direction);
+        }
       }
       const button = els.tabSearchResultTabs.children[index];
-      if (focus) button.focus();
-      button.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (focus) button.focus({ preventScroll: true });
+      button.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
     }
 
-    // Change the result tab by one and jump to its first match (immediately, like ↑↓)
-    function stepTabSearchResultTab(direction) {
+    // Move to the next tab of results and jump to its first match. With focus on
+    // a result row, focus moves to that match's row
+    function stepTabSearchResultTab(direction, { focusResultRow }) {
       const groups = tabSearchSnapshot?.groups ?? [];
       if (groups.length < 2) return false;
       const current = groups.findIndex(({ tab }) => tab.id === tabSearchResultTabId);
       const index = (Math.max(0, current) + direction + groups.length) % groups.length;
-      browseTo(groups[index].start);
-      selectTabSearchResultTab(index);
+      selectTabSearchResultTab(index, { direction });
+      if (focusResultRow) {
+        focusResult(groups[index].start);
+      } else {
+        browseTo(groups[index].start);
+      }
       return true;
     }
 
@@ -316,49 +501,89 @@
       tabSearchDecorations.set(decorations);
     }
 
-    // Jump to a match and keep the list open (↑↓, Enter, a click on a result).
-    // From the search box this enters the choosing state, so ← → and ↑↓ work next
+    // Jump to a match and keep the list open. From the search box this starts
+    // choosing results, so ← → work next
     function browseTo(index) {
       selectTabSearchMatch(index, { keepPanelOpen: true });
-      if (tabSearchIndex >= 0 && document.activeElement === els.tabSearchInput) setBrowsing(true);
+      if (tabSearchPanelOpen && tabSearchIndex >= 0 && document.activeElement === els.tabSearchInput) {
+        setBrowsing(true);
+      }
     }
 
-    function stepBrowse(direction, { open = true } = {}) {
+    // Choose a result row. The editor behind moves to that match; the list stays open
+    function focusResult(index) {
+      if (deps.getEditor()) {
+        selectTabSearchMatch(index, { keepPanelOpen: true, keepFocus: true });
+      } else {
+        tabSearchIndex = index;
+        tabSearchPanelOpen = true;
+        renderTabSearchCount();
+      }
+      const result = els.tabSearchResults.querySelector('[aria-current="true"]');
+      result?.focus({ preventScroll: true });
+    }
+
+    // result: the focused result row. From outside the rows (the box, the tab of
+    // results) go to the chosen result, or the tab's first one. ↑ on the first
+    // row goes to the tab of results
+    function moveResultFocus(direction, result) {
+      if (!deps.getEditor()) return;
+      if (!result && !tabSearchPanelOpen) setTabSearchPanelOpen(true);
+      const group = tabSearchSnapshot?.groups.find(({ tab }) => tab.id === tabSearchResultTabId);
+      if (!group) return;
+      if (!result) {
+        const selected = tabSearchIndex >= group.start && tabSearchIndex < group.end;
+        focusResult(selected ? tabSearchIndex : group.start);
+        return;
+      }
+      const index = Number(result.dataset.resultIndex) + direction;
+      if (index < group.start) {
+        els.tabSearchResultTabs.querySelector('[aria-selected="true"]')?.focus();
+      } else if (index < group.end) {
+        focusResult(index);
+      }
+    }
+
+    // decide: Enter in the search box. Jump to the match and close the list
+    function stepBrowse(direction, { decide = false } = {}) {
       if (!deps.getEditor()) return;
       refreshTabSearch();
       const total = tabSearchMatches.length;
       if (!total) return;
       const index = logic.stepIndex(tabSearchIndex, total, direction);
-      // Enter and the prev/next buttons do not open a closed list
-      if (open || tabSearchPanelOpen) browseTo(index);
+      // Enter and the previous / next buttons do not open a closed list
+      if (tabSearchPanelOpen && !decide) browseTo(index);
       else selectTabSearchMatch(index);
     }
 
-    function selectTabSearchMatch(index, { keepPanelOpen = false } = {}) {
+    // keepPanelOpen: keep the list open (closing it means the match is decided).
+    // keepFocus: leave focus on the result row (choosing inside the list)
+    function selectTabSearchMatch(index, { keepPanelOpen = false, keepFocus = false } = {}) {
       const match = tabSearchMatches[index];
       const editor = deps.getEditor();
       if (!editor || !match) return;
+      // The height covered before the list closes. The match stays where the list's bottom was
+      const covered = coveredHeight();
       const { tabId } = match;
+      // Set these before moving the selection. Otherwise the cursor watch sees the
+      // match lost, drops the frame, and the frame no longer slides between rows
+      tabSearchIndex = index;
+      tabSearchResultTabId = tabId;
       if (deps.getActiveTab()?.id !== tabId) deps.setActiveTab(tabId, { focus: false });
       const range = tabSearchRange(match);
       editor.setSelection(range);
+      // Switching tabs swaps the model, and the cursor watch may have cleared them
       tabSearchIndex = index;
       tabSearchResultTabId = tabId;
-      const group = tabSearchSnapshot.groups.find(({ tab }) => tab.id === tabId);
-      tabSearchPage = logic.pageOfIndex(index, group);
-      if (els.tabSearchPanel.contains(document.activeElement)) els.tabSearchInput.focus();
+      resumeResultNavigation = true;
+      if (!keepFocus && els.tabSearchPanel.contains(document.activeElement)) els.tabSearchInput.focus();
       tabSearchPanelOpen = keepPanelOpen;
       if (!keepPanelOpen) setBrowsing(false);
       renderTabSearchCount();
-      revealBelowPanel(range);
-      if (keepPanelOpen) {
-        els.tabSearchResults
-          .querySelector('[aria-current="true"]')
-          ?.scrollIntoView({ block: "nearest" });
-      }
+      revealBelowPanel(range, covered);
     }
 
-    // Height the list hides from the editor's top (0 when the list is closed)
+    // The height of the editor's top hidden by the list (0 when the list is closed)
     function coveredHeight() {
       const editor = deps.getEditor();
       if (!editor || els.tabSearchPanel.hidden || els.tabSearch.inert) return 0;
@@ -367,78 +592,49 @@
       return Math.max(0, Math.round(els.tabSearchPanel.getBoundingClientRect().bottom - top));
     }
 
-    // Fit the space above line 1 to the height the list covers. Moving the
-    // scroll by the same added or removed height keeps the text on screen still.
-    // Do not shrink it while the space is visible (that moves text up); shrink
-    // it once it is out of sight
-    function syncTopSpace() {
+    // Show the match line right below the list (covered: the height the list
+    // hides), or in the middle when the list is closed. A line near the top that
+    // cannot go below the list leaves the scroll at the top; no space is added
+    // above the text
+    function revealBelowPanel(range, covered = coveredHeight()) {
       const editor = deps.getEditor();
-      if (!editor?.getModel()) return;
-      const want = coveredHeight();
-      const have = topSpace?.height ?? 0;
-      if (want === have) return;
-      if (want < have && editor.getScrollTop() < have) return;
-      editor.changeViewZones((zones) => {
-        if (topSpace && want === 0) {
-          zones.removeZone(topSpace.id);
-          topSpace = null;
-        } else if (topSpace) {
-          topSpace.zone.heightInPx = want;
-          topSpace.height = want;
-          zones.layoutZone(topSpace.id);
-        } else {
-          const zone = { afterLineNumber: 0, heightInPx: want, domNode: document.createElement("div") };
-          topSpace = { id: zones.addZone(zone), zone, height: want };
-        }
-      });
-      editor.setScrollTop(editor.getScrollTop() + want - have);
-    }
-
-    // Show the match in the middle of the part the list does not cover
-    function revealBelowPanel(range) {
-      const editor = deps.getEditor();
-      syncTopSpace();
-      const covered = coveredHeight();
-      if (!covered) {
+      const { height } = editor.getLayoutInfo();
+      const lineHeight = editor.getOption(deps.getMonaco().editor.EditorOption.lineHeight);
+      if (!covered || covered + lineHeight > height) {
         editor.revealRangeInCenter(range);
         return;
       }
-      // Leave the horizontal (long lines) to Monaco; fit only the vertical below the list
+      // Leave horizontal reveal (long lines) to Monaco; only align vertically below the list
       editor.revealRangeInCenterIfOutsideViewport(range, 1);
-      const { height } = editor.getLayoutInfo();
-      const lineHeight = editor.getOption(deps.getMonaco().editor.EditorOption.lineHeight);
       const lineTop = editor.getTopForLineNumber(range.startLineNumber);
-      const middle = covered + (height - covered) / 2;
-      editor.setScrollTop(Math.max(0, lineTop + lineHeight / 2 - middle));
+      editor.setScrollTop(Math.max(0, lineTop - covered));
     }
 
-    function setTabSearchPanelOpen(open) {
+    function setTabSearchPanelOpen(open, { focusTab = false } = {}) {
       tabSearchPanelOpen = open;
-      if (!open) setBrowsing(false);
-      renderTabSearchPanel();
       if (open) {
-        els.tabSearchResultTabs.querySelector('[aria-selected="true"]')
-          ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-        els.tabSearchResults.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+        tabSearchResultTabId = deps.getActiveTab()?.id ?? null;
+      } else {
+        setBrowsing(false);
       }
+      renderTabSearchPanel();
+      return open && revealSelectedResultTab({ focus: focusTab });
     }
 
-    // Call after the editor exists. Wires the highlight container and the cursor watch
+    function revealSelectedResultTab({ focus = false, behavior = "auto" } = {}) {
+      if (els.tabSearchPanel.hidden) return false;
+      const tab = els.tabSearchResultTabs.querySelector('[aria-selected="true"]');
+      if (!tab) return false;
+      if (focus) tab.focus({ preventScroll: true });
+      tab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest", behavior });
+      return true;
+    }
+
+    // Called once the editor exists. Connects the highlights and the cursor watch
     function attachEditor() {
       const editor = deps.getEditor();
       tabSearchDecorations = editor.createDecorationsCollection();
       editor.onDidChangeModel(renderTabSearchHighlights);
-      // Changing the tab drops the space from the editor. Add it again for the new tab
-      editor.onDidChangeModel(() => {
-        topSpace = null;
-        syncTopSpace();
-      });
-      // When the list opens or closes or its height changes with the result count, refit the space
-      new ResizeObserver(() => syncTopSpace()).observe(els.tabSearchPanel);
-      // The space kept because it was visible shrinks once scrolling hides it
-      editor.onDidScrollChange(({ scrollTopChanged }) => {
-        if (scrollTopChanged && topSpace && topSpace.height > coveredHeight()) syncTopSpace();
-      });
       editor.onDidChangeCursorSelection(({ selection }) => {
         const match = tabSearchMatches[tabSearchIndex];
         if (!match) return;
@@ -452,6 +648,7 @@
           return;
         }
         tabSearchIndex = -1;
+        resumeResultNavigation = false;
         renderTabSearchCount();
       });
     }
@@ -470,12 +667,12 @@
       els.tabSearchInput.addEventListener("click", () => {
         if (!tabSearchPanelOpen) setTabSearchPanelOpen(true);
       });
-      // A click in the search box, starting the IME, or leaving the box goes back to text input
+      // A click in the box, starting IME composition or leaving the box returns to typing
       els.tabSearchInput.addEventListener("pointerdown", () => setBrowsing(false));
       els.tabSearchInput.addEventListener("compositionstart", () => setBrowsing(false));
       els.tabSearchInput.addEventListener("blur", () => setBrowsing(false));
       els.toggleTabSearchResults.addEventListener("click", () => {
-        setTabSearchPanelOpen(!tabSearchPanelOpen);
+        setTabSearchPanelOpen(!tabSearchPanelOpen, { focusTab: true });
       });
       document.addEventListener("click", (event) => {
         if (els.tabSearch.inert || els.tabSearchPanel.hidden) return;
@@ -486,9 +683,9 @@
       }, true);
       els.tabSearch.addEventListener("submit", (event) => {
         event.preventDefault();
-        stepBrowse(1, { open: false });
+        stepBrowse(1);
       });
-      els.tabSearchPrev.addEventListener("click", () => stepBrowse(-1, { open: false }));
+      els.tabSearchPrev.addEventListener("click", () => stepBrowse(-1));
       els.tabSearchResultTabs.addEventListener("click", (event) => {
         const target = event.target;
         if (!(target instanceof Element)) return;
@@ -496,6 +693,7 @@
         if (tab) selectTabSearchResultTab(Number(tab.dataset.resultTabIndex));
       });
       els.tabSearchResultTabs.addEventListener("keydown", (event) => {
+        if (deps.isImeKey(event) || NT.ui.modifiers(event) !== "") return;
         const index = Number(event.target.dataset?.resultTabIndex);
         if (!Number.isInteger(index)) return;
         const total = tabSearchSnapshot.groups.length;
@@ -507,51 +705,70 @@
         };
         if (!Object.hasOwn(positions, event.key)) return;
         event.preventDefault();
-        selectTabSearchResultTab(positions[event.key], { focus: true });
+        const direction = event.key === "ArrowLeft" || event.key === "Home" ? -1 : 1;
+        selectTabSearchResultTab(positions[event.key], { focus: true, direction });
       });
+      // A click or Enter on a result decides: jump to the match and close the list
       els.tabSearchResults.addEventListener("click", (event) => {
         const target = event.target;
         if (!(target instanceof Element)) return;
         const result = target.closest("button[data-result-index]");
-        if (result) browseTo(Number(result.dataset.resultIndex));
+        if (result) selectTabSearchMatch(Number(result.dataset.resultIndex));
       });
-      for (const [button, direction] of [[els.tabSearchPagePrev, -1], [els.tabSearchPageNext, 1]]) {
-        button.addEventListener("click", () => {
-          if (button.getAttribute("aria-disabled") === "true") return;
-          tabSearchPage += direction;
-          renderTabSearchPanel();
-        });
-      }
+      // Focus in the box hides the frame; back in the list or tabs, it frames the chosen result
+      els.tabSearch.addEventListener("focusin", (event) => {
+        if (els.tabSearchPanel.hidden) return;
+        trackResultFrame(event.target === els.tabSearchInput
+          ? null
+          : els.tabSearchResults.querySelector('[aria-current="true"]'));
+      });
+      els.tabSearchResults.addEventListener("wheel", stopResultScroll, { passive: true });
+      els.tabSearchResults.addEventListener("pointerdown", stopResultScroll);
+      els.tabSearchResults.addEventListener("scroll", () => {
+        updateResultFrame();
+        renderMoreResults();
+      }, { passive: true });
       els.tabSearch.addEventListener("keydown", (event) => {
         if (deps.isImeKey(event)) return;
         const onInput = event.target === els.tabSearchInput;
+        const onPanelToggle = tabSearchPanelOpen && event.target === els.toggleTabSearchResults;
         const onResult = event.target instanceof Element && event.target.closest(".tab-search-result");
+        const onResultTab = els.tabSearchResultTabs.contains(event.target);
         const plain = NT.ui.modifiers(event) === "";
         if (event.key === "Escape") {
           event.preventDefault();
           setTabSearchOpen(false);
         } else if (event.key === "Enter" && onInput) {
           event.preventDefault();
-          stepBrowse(event.shiftKey ? -1 : 1, { open: false });
-        } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && onInput && noAltMod(event)) {
+          stepBrowse(event.shiftKey ? -1 : 1, { decide: true });
+        } else if (event.key === "ArrowUp" && onResultTab && plain) {
+          // Up goes results → tab of results → search box
           event.preventDefault();
-          stepBrowse(event.key === "ArrowDown" ? 1 : -1);
+          setBrowsing(false);
+          els.tabSearchInput.focus({ preventScroll: true });
+        } else if (
+          plain &&
+          ((event.key === "ArrowDown" && (onInput || onPanelToggle || onResult || onResultTab)) ||
+            (event.key === "ArrowUp" && onResult))
+        ) {
+          event.preventDefault();
+          moveResultFocus(event.key === "ArrowDown" ? 1 : -1, onResult);
         } else if (
           (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
           plain &&
           ((browsing && onInput) || onResult)
         ) {
-          // While choosing a result (or on a result row), ← → change the result tab
+          // While choosing results (or on a result row), ← → change the tab of results
           event.preventDefault();
-          stepTabSearchResultTab(event.key === "ArrowRight" ? 1 : -1);
+          stepTabSearchResultTab(event.key === "ArrowRight" ? 1 : -1, { focusResultRow: Boolean(onResult) });
         } else if (browsing && onInput && !MODIFIER_KEYS.has(event.key)) {
-          // Text, Backspace, Shift+← and so on go back to text input and work as usual
+          // Letters, Backspace, Shift+← and so on return to typing and take effect
           setBrowsing(false);
         }
       });
     }
 
-    // ⌘F / Ctrl+F opens the header tab search, not Monaco's search.
+    // ⌘F / Ctrl+F opens the header's tab search instead of Monaco's find.
     // Pressed inside the search, it closes it and returns to the editor
     function handleFindShortcut(event) {
       if (event.defaultPrevented || event.isComposing) return;
@@ -569,10 +786,9 @@
         const editor = deps.getEditor();
         setTabSearchOpen(false, { restoreFocus: !editor });
         editor?.focus();
-      } else {
+      } else if (!setTabSearchPanelOpen(true, { focusTab: true })) {
         els.tabSearchInput.focus();
         els.tabSearchInput.select();
-        if (els.tabSearchInput.value) setTabSearchPanelOpen(true);
       }
     }
 

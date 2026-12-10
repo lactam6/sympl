@@ -122,8 +122,6 @@
     "search.empty": "一致する箇所がありません",
     "search.matchingTabs": "一致するタブ",
     "search.results": "検索結果",
-    "search.pagePrev": "前の結果",
-    "search.pageNext": "次の結果",
     "search.count": "{count}件",
     "search.clear": "検索語を消す",
     "search.tabCount": "{title}、{count}件",

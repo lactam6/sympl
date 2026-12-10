@@ -197,10 +197,8 @@
   --nt-clock-weight: 300;
   --nt-clock-tracking: -0.04em;
   --nt-drawer-width: 320px;
-  /* The frame around the chosen cross-tab search result. */
-  --nt-search-current-outline: 2px;
-  /* The cross-tab search results lie over the editor; kept low so most of it stays in view. */
-  --nt-search-panel-max-height: min(40dvh, 20rem);
+  /* Maximum height of the YAML problems list. */
+  --nt-problems-panel-max-height: min(40dvh, 20rem);
   --nt-drawer-width-wide: 344px;
   --nt-top-app-bar-height: 64px;
   --nt-tab-height: 48px;

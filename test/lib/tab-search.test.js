@@ -56,17 +56,6 @@ test("relocate finds the previous match by tab, line and column", () => {
   assert.equal(ts.relocate(matches, { tabId: "c", line: 2, column: 5 }), -1);
 });
 
-test("paging: page count, clamp and the page of an index", () => {
-  const group = { start: 10, end: 75 };
-  assert.equal(ts.pageCount(group), 3);
-  assert.equal(ts.pageCount({ start: 0, end: 30 }), 1);
-  assert.equal(ts.clampPage(5, 3), 2);
-  assert.equal(ts.clampPage(1, 0), 0);
-  assert.equal(ts.pageOfIndex(10, group), 0);
-  assert.equal(ts.pageOfIndex(40, group), 1);
-  assert.equal(ts.pageOfIndex(74, group), 2);
-});
-
 test("count label", () => {
   assert.equal(ts.countLabel(5, 1, true), "2/5");
   assert.equal(ts.countLabel(5, -1, true), "5件");
