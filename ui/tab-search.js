@@ -29,7 +29,8 @@
  * times. Each row's height follows from how many preview lines it shows
  * (1 to 3), measured once per drawn list, so the list has its full height and
  * any row's place is known without building the rows before it. Rows are
- * positioned absolutely at those places. The chosen row and the focused one
+ * positioned absolutely at those places. When a built row's height stops
+ * matching (the text size changed), the heights are measured again. The chosen row and the focused one
  * are kept while they are out of view, so focus and the frame stay on them.
  *
  * NT.tabSearch.create(deps) returns { setOpen, refresh, renderHighlights,
@@ -80,6 +81,13 @@
     const tabHighlightResize = new ResizeObserver(updateTabHighlight);
     let framedResult = null;
     const resultFrameResize = new ResizeObserver(updateResultFrame);
+    // Re-placing rows inside the observer's callback would resize rows it watches
+    // in the same pass (a "ResizeObserver loop" error), so it waits a frame
+    let resultHeightsFrame;
+    const resultRowResize = new ResizeObserver(() => {
+      cancelAnimationFrame(resultHeightsFrame);
+      resultHeightsFrame = requestAnimationFrame(checkResultHeights);
+    });
     // Choosing results with ↑↓ (← → change the tab of results)
     let browsing = false;
 
@@ -204,6 +212,7 @@
           slideResultLists(direction ?? Math.sign(tabIndex - previous.tabIndex), duration, style);
         }
         if (!switchingTabs) trackResultFrame(null);
+        resultRowResize.disconnect();
         els.tabSearchResults.replaceChildren();
         els.tabSearchResults.scrollTo({ top: 0, behavior: "instant" });
         tabSearchRenderedResults = layoutResults(group, tabIndex);
@@ -228,8 +237,21 @@
     // Where every row of the shown tab of results goes. Rows of the same number
     // of preview lines have the same height, so one row of each kind is measured
     function layoutResults(group, tabIndex) {
+      const spacer = document.createElement("li");
+      spacer.className = "tab-search-results-spacer";
+      spacer.setAttribute("aria-hidden", "true");
+      els.tabSearchResults.append(spacer);
+      const rendered = { snapshot: tabSearchSnapshot, tabIndex, group, spacer, rows: new Map() };
+      measureResults(rendered);
+      return rendered;
+    }
+
+    // Measure one row of each preview line count and work out every row's top
+    // (rendered.tops), the space between rows and the list's top padding
+    function measureResults(rendered) {
       const list = els.tabSearchResults;
       const style = getComputedStyle(list);
+      const { group } = rendered;
       const gap = parseFloat(style.rowGap) || 0;
       const count = group.end - group.start;
       const heights = new Map();
@@ -245,19 +267,35 @@
         }
         tops[k + 1] = tops[k] + heights.get(lines) + gap;
       }
-      const spacer = document.createElement("li");
-      spacer.className = "tab-search-results-spacer";
-      spacer.setAttribute("aria-hidden", "true");
-      spacer.style.height = `${Math.max(0, tops[count] - gap)}px`;
-      list.append(spacer);
-      return {
-        snapshot: tabSearchSnapshot,
-        tabIndex,
-        group,
-        tops,
-        padding: parseFloat(style.paddingTop) || 0,
-        rows: new Map(),
-      };
+      rendered.spacer.style.height = `${Math.max(0, tops[count] - gap)}px`;
+      rendered.tops = tops;
+      rendered.gap = gap;
+      rendered.padding = parseFloat(style.paddingTop) || 0;
+    }
+
+    // A built row whose height no longer matches its place (the text size
+    // changed): measure again and move the rows, keeping the first row in view
+    // where it was
+    function checkResultHeights() {
+      const rendered = tabSearchRenderedResults;
+      if (!rendered) return;
+      const { group, rows } = rendered;
+      const changed = [...rows].some(([index, row]) => {
+        const k = index - group.start;
+        const expected = rendered.tops[k + 1] - rendered.tops[k] - rendered.gap;
+        return row.offsetHeight && Math.abs(row.offsetHeight - expected) > 0.5;
+      });
+      if (!changed) return;
+      const list = els.tabSearchResults;
+      const anchor = rowAt(rendered.tops, list.scrollTop - rendered.padding);
+      const within = list.scrollTop - rendered.padding - rendered.tops[anchor];
+      measureResults(rendered);
+      for (const [index, row] of rows) {
+        row.style.top = `${rendered.padding + rendered.tops[index - group.start]}px`;
+      }
+      list.scrollTo({ top: rendered.padding + rendered.tops[anchor] + within, behavior: "instant" });
+      renderVisibleResults();
+      updateResultFrame();
     }
 
     // Build the rows in view and a screen above and below, plus the chosen and
@@ -281,6 +319,7 @@
 
       for (const [index, row] of rows) {
         if (keep.has(index)) continue;
+        resultRowResize.unobserve(row);
         row.remove();
         rows.delete(index);
       }
@@ -299,8 +338,9 @@
         row.setAttribute("aria-posinset", String(k + 1));
         row.firstChild.disabled = !deps.getEditor();
         if (index === tabSearchIndex) row.firstChild.setAttribute("aria-current", "true");
-        list.insertBefore(row, next < built.length ? rows.get(built[next]) : list.lastChild);
+        list.insertBefore(row, next < built.length ? rows.get(built[next]) : rendered.spacer);
         rows.set(index, row);
+        resultRowResize.observe(row);
       }
     }
 
