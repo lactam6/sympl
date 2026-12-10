@@ -1388,11 +1388,16 @@
 
     renderRail();
     renderTabs();
-    syncEditorToActiveTab({ focus: true, atEnd: true });
-    rail.updateDocRow(doc);
+    // Focus goes to the editor once the naming dialog closes
+    syncEditorToActiveTab({ atEnd: true });
+    rail.refreshAfterEdit(doc);
+
+    // Name the new tab right away; closing the dialog returns to the editor
+    openRenameDialog("tab", tab.id, { added: true });
   }
 
-  function renameTab(tabId, title) {
+  // focusEditor: renamed from the tab strip, so go back to writing
+  function renameTab(tabId, title, { focusEditor = false } = {}) {
     const found = findTabById(tabId);
     if (!found) return;
 
@@ -1403,7 +1408,8 @@
     rail.refreshAfterRename(found.doc);
 
     requestAnimationFrame(() => {
-      document.getElementById(`tab-${tabId}`)?.focus();
+      if (focusEditor && editor) editor.focus();
+      else document.getElementById(`tab-${tabId}`)?.focus();
     });
   }
 
@@ -1959,7 +1965,7 @@
         {
           label: t("tab.rename"),
           iconName: "edit",
-          onSelect: () => openRenameDialog("tab", tab.id),
+          onSelect: () => openRenameDialog("tab", tab.id, { fromRail: vertical }),
         },
         {
           label: t(vertical ? "tab.moveUp" : "tab.moveLeft"),
@@ -2015,7 +2021,9 @@
 
   /* ---------- Dialogs ---------- */
 
-  function openRenameDialog(kind, id) {
+  // fromRail: opened from the drawer (focus returns there).
+  // added: naming a tab just added (focus goes to the editor even on cancel)
+  function openRenameDialog(kind, id, { fromRail = false, added = false } = {}) {
     let currentTitle = "";
     let dialogTitle = "";
     let fieldLabel = "";
@@ -2035,7 +2043,7 @@
     }
 
     menu.close({ restoreFocus: false });
-    pendingRename = { kind, id };
+    pendingRename = { kind, id, fromRail, added };
     els.renameTitle.textContent = dialogTitle;
     els.renameLabel.textContent = fieldLabel;
     els.renameInput.maxLength = kind === "document" ? 120 : 80;
@@ -2072,13 +2080,18 @@
     const title = els.renameInput.value.trim();
     if (els.renameDialog.returnValue === "ok" && title) {
       if (pending.kind === "tab") {
-        renameTab(pending.id, title);
+        renameTab(pending.id, title, { focusEditor: !pending.fromRail });
         return;
       }
       renameDocument(pending.id, title);
       return;
     }
 
+    // A tab just added can be written in even if the name was left as it is
+    if (pending.added && editor) {
+      requestAnimationFrame(() => editor?.focus());
+      return;
+    }
     focusRenameTarget(pending);
   }
 

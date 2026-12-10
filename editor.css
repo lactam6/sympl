@@ -1386,6 +1386,8 @@ body.rail-tab-dragging * {
 }
 
 .tabs {
+  /* The dragged tab is placed by offsetLeft (coordinates inside the strip) */
+  position: relative;
   display: flex;
   flex: 0 1 auto;
   align-items: stretch;
@@ -1421,8 +1423,13 @@ body.rail-tab-dragging * {
   pointer-events: none;
 }
 
+/* The dragged tab follows the pointer (ui/tab-drag.js sets translate) and
+   passes over the other tabs */
 .tab-item.dragging {
-  opacity: calc(1 - var(--md-sys-state-dragged-opacity) * 3);
+  z-index: 1;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-surface-container-high);
+  box-shadow: var(--md-sys-elevation-2);
 }
 
 .tab {

@@ -1,12 +1,14 @@
 /*
  * Reorder tabs in the strip by dragging.
  *
- * - Pressing a tab and moving 6px makes it a drag, and the tabs reorder to
- *   follow the pointer (a pointer in a tab's left half inserts before it).
+ * - Pressing a tab and moving 6px makes it a drag. The grabbed tab follows the
+ *   pointer over the others, and the tabs reorder by its center (past a tab's
+ *   middle, it goes on that side); the others slide to their new place.
  * - At (or beyond) the ends of the tab strip, it scrolls sideways, faster the
  *   closer to the end, so tabs that were out of sight can be reached.
- * - On release it passes the current DOM order to commitOrder(tabId, order).
- *   Losing the pointer (pointercancel) redraws with rerender().
+ * - On release it passes the current DOM order to commitOrder(tabId, order),
+ *   and the tab slides from where it was let go to its place. Losing the
+ *   pointer (pointercancel) redraws with rerender(), sliding back the same way.
  * - The click right after a drag makes consumeClick() return true once, and
  *   the caller does not open the tab.
  *
@@ -75,6 +77,8 @@
         if (distance < NT.edgeScroll.DRAG_THRESHOLD) return;
 
         drag.dragging = true;
+        // Where in the tab it was grabbed, so the tab keeps that point under the pointer
+        drag.grabX = drag.startX - drag.item.getBoundingClientRect().left;
         drag.item.classList.add("dragging");
         doc.body.classList.add("tab-dragging");
       }
@@ -85,25 +89,66 @@
       updateScroll();
     }
 
-    // Reorder the dragged tab to follow the pointer
-    function placeDraggedTab(x) {
-      const items = [...strip.querySelectorAll(".tab-item")].filter((item) => item !== drag.item);
-      const reference =
-        items.find((item) => {
-          const rect = item.getBoundingClientRect();
-          return x < rect.left + rect.width / 2;
-        }) ?? null;
+    // Tab slides keyed by element
+    const animations = new WeakMap();
 
-      if (reference) {
-        if (drag.item.nextElementSibling !== reference) {
-          strip.insertBefore(drag.item, reference);
-        }
+    function motion() {
+      const style = view.getComputedStyle(strip);
+      return {
+        duration: parseFloat(style.getPropertyValue("--md-sys-motion-duration-short4")),
+        easing: style.getPropertyValue("--md-sys-motion-easing-emphasized-decelerate").trim(),
+      };
+    }
+
+    // Show the change of place before and after update() as a sideways slide
+    // (FLIP). Elements are matched by tabId, so update() may redraw the strip
+    function animateTabItems(update, { skip = null } = {}) {
+      const { duration, easing } = motion();
+      const items = () =>
+        [...strip.querySelectorAll(".tab-item")].filter((item) => item.dataset.tabId !== skip);
+      if (!(duration > 0)) {
+        update();
         return;
       }
-
-      if (strip.lastElementChild !== drag.item) {
-        strip.append(drag.item);
+      const before = new Map(items().map((item) => [item.dataset.tabId, item.getBoundingClientRect().left]));
+      for (const item of items()) animations.get(item)?.cancel();
+      update();
+      for (const item of items()) {
+        const offset = (before.get(item.dataset.tabId) ?? NaN) - item.getBoundingClientRect().left;
+        if (!Number.isFinite(offset) || Math.abs(offset) < 1) continue;
+        animations.set(item, item.animate([{ translate: `${offset}px 0` }, { translate: "0 0" }], { duration, easing }));
       }
+    }
+
+    // The pointer's x in the strip's content coordinates (unchanged by scrolling)
+    function contentX(x) {
+      const rect = strip.getBoundingClientRect();
+      return x - rect.left - strip.clientLeft + strip.scrollLeft;
+    }
+
+    // Reorder the dragged tab by the pointer, and move it along with the pointer
+    function placeDraggedTab(x) {
+      const current = drag;
+      const pointerX = contentX(x);
+      const items = [...strip.querySelectorAll(".tab-item")].filter((item) => item !== current.item);
+      // Decide by the grabbed tab's center. Other tabs may be sliding, so compare
+      // with where they end up (offsetLeft)
+      const center = pointerX - current.grabX + current.item.offsetWidth / 2;
+      const reference = items.find((item) => center < item.offsetLeft + item.offsetWidth / 2) ?? null;
+
+      const moved = reference
+        ? current.item.nextElementSibling !== reference
+        : strip.lastElementChild !== current.item;
+      if (moved) {
+        animateTabItems(() => {
+          if (reference) strip.insertBefore(current.item, reference);
+          else strip.append(current.item);
+        }, { skip: current.tabId });
+      }
+
+      const max = Math.max(0, strip.scrollWidth - current.item.offsetWidth);
+      const left = Math.min(max, Math.max(0, pointerX - current.grabX));
+      current.item.style.translate = `${left - current.item.offsetLeft}px 0`;
     }
 
     // Sideways scroll speed for one frame (px), faster nearer the strip's end
@@ -146,19 +191,20 @@
         reportError(error, { boundary: "editor.tabs", level: "debug" });
       }
 
-      current.item.classList.remove("dragging");
       doc.body.classList.remove("tab-dragging");
 
-      if (!current.dragging) return;
+      if (!current.dragging) {
+        current.item.classList.remove("dragging");
+        return;
+      }
 
       suppressClick = true;
       setTimeout(() => {
         suppressClick = false;
       }, 0);
-      commitOrder(
-        current.tabId,
-        [...strip.querySelectorAll(".tab-item")].map((item) => item.dataset.tabId)
-      );
+      // The redraw replaces the dragged element; the new one slides from where it was let go
+      const order = [...strip.querySelectorAll(".tab-item")].map((item) => item.dataset.tabId);
+      animateTabItems(() => commitOrder(current.tabId, order));
     }
 
     function handlePointerCancel(event) {
@@ -167,7 +213,6 @@
       const current = drag;
       drag = null;
       cancelAnimationFrame(current.scrollFrame);
-      current.item.classList.remove("dragging");
       doc.body.classList.remove("tab-dragging");
 
       try {
@@ -177,7 +222,8 @@
         reportError(error, { boundary: "editor.tabs", level: "debug" });
       }
 
-      if (current.dragging) rerender();
+      if (current.dragging) animateTabItems(() => rerender());
+      else current.item.classList.remove("dragging");
     }
 
     /** True for the click right after a drag. Consumed once when called. */
