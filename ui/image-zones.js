@@ -561,6 +561,7 @@
       finishRemoval: () => finishImageRemoval?.(),
       bindEvents,
       revokeObjectUrls,
+      syncPendingImages: () => store.syncPendingImages(),
     };
   }
 

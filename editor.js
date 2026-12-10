@@ -34,6 +34,8 @@
     openInTab: $("open-in-tab"),
     lockDialog: $("lock-dialog"),
     lockReload: $("lock-reload"),
+    lockUnsaved: $("lock-unsaved"),
+    lockExport: $("lock-export"),
     openHelp: $("open-help"),
     editModeRow: $("edit-mode-row"),
     editMode: $("edit-mode"),
@@ -147,6 +149,9 @@
   // Load/save failure (AppError). null means normal
   let loadError = null;
   let lastSaveError = null;
+  // Why the folder refused the last save although the host is connected ("" when none)
+  let saveHostReason = "";
+  let notifiedHostReason = "";
   let saveBlocked = false;
   let saveRetryPaused = false;
 
@@ -162,6 +167,11 @@
   let vaultRoot = "";
   let vaultHashes = {};
   let vaultDocIds = [];
+  // The folder's titles and tab order as of the last sync (sent so the host can
+  // tell what the editor changed from what the AI changed), and the hashes of
+  // content submitted in saves whose outcome is unknown (lib/vault-sync.js)
+  let vaultStructure = null;
+  let vaultAltHashes = {};
   let vaultImported = false;
   // Whether the folder was reachable at startup (if not, the browser copy is opened when there is one from earlier use)
   let vaultReachableAtStart = false;
@@ -353,6 +363,8 @@
       }
       // Load what the AI or others added to the folder while disconnected
       if (!vaultDirty && revision === savedRevision) await reloadFromVault();
+      // Upload images pasted while the folder was unreachable
+      runInBackground(imageZones.syncPendingImages(), "editor.images");
       return { ok: true };
     } finally {
       els.vaultReconnect.disabled = false;
@@ -385,6 +397,8 @@
       hashes: { ...vaultHashes },
       docIds: [...vaultDocIds],
       unsynced,
+      structure: vaultStructure,
+      altHashes: { ...vaultAltHashes },
     };
     const run = mirrorQueue.then(async () => {
       const saved = await notesStore.save(snapshot);
@@ -534,7 +548,12 @@
       NT.reportError(error, { boundary: "editor.vault", level: "warn" });
     }
 
-    const plan = NT.vaultSync.planStartup({ vault, mirror, record });
+    const plan = NT.vaultSync.planStartup({
+      vault,
+      mirror,
+      record,
+      recordUnreadable: !recordRead.ok,
+    });
     if (plan.use === "browser") return mirror;
     // The browser copy failed to load and there is no folder: keep saving blocked so an empty copy does not overwrite it
     if (!vault && loadError !== null) return mirror;
@@ -564,7 +583,10 @@
         vaultHashes = imported?.hashes || {};
         vaultDocIds = imported?.baseDocIds || [];
         vaultImported = true;
-        return normalizeState(imported?.state);
+        const importedState = normalizeState(imported?.state);
+        vaultStructure = NT.vaultSync.structureFromState(importedState);
+        vaultAltHashes = {};
+        return importedState;
       } catch (error) {
         NT.reportError(error, { boundary: "editor.vault", level: "warn" });
         vaultReachableAtStart = false;
@@ -575,6 +597,8 @@
 
     vaultHashes = plan.hashes;
     vaultDocIds = plan.docIds;
+    vaultStructure = plan.structure;
+    vaultAltHashes = plan.altHashes;
     return plan.use === "vault" ? NT.vaultSync.keepLocalSelection(vault.state, mirror) : mirror;
   }
 
@@ -651,6 +675,7 @@
 
     adoptVaultState(next, hashes, docIds);
     updateVaultStatus("vault");
+    runInBackground(imageZones.syncPendingImages(), "editor.images");
   }
 
   /* Apply loaded state to the screen. Shared by save-location switches and
@@ -684,6 +709,8 @@
     state = next;
     vaultHashes = hashes;
     vaultDocIds = docIds;
+    vaultStructure = NT.vaultSync.structureFromState(next);
+    vaultAltHashes = {};
 
     if (state.documents.some((doc) => doc.id === previousDocId)) {
       state.activeDocumentId = previousDocId;
@@ -915,6 +942,7 @@
     els.saveDetailsLocation.textContent = vaultMode && vaultRoot ? vaultRoot : t("save.thisBrowser");
     els.saveDetailsError.textContent =
       lastSaveError?.message ||
+      saveHostReason ||
       (vaultDirty
         ? t("save.keptInBrowser")
         : "");
@@ -973,9 +1001,16 @@
     const saveResult = await vaultClient.save(
       state,
       { ...submitted.hashes },
-      [...vaultDocIds]
+      [...vaultDocIds],
+      { baseStructure: vaultStructure, altHashes: vaultAltHashes }
     );
-    if (!saveResult.ok) throw saveResult.error;
+    if (!saveResult.ok) {
+      // No reply from the host (timeout, disconnect): the save may still have
+      // been written. Remember what was submitted so that the next save does not
+      // take it for someone else's edit
+      if (!saveResult.error?.hostCode) await rememberSubmittedHashes(submitted);
+      throw saveResult.error;
+    }
     const result = saveResult.value;
     // Do not include hashes of tabs the editor does not know (added by the AI) in the base.
     // Including them would make the next save mistake them for "deleted by the editor".
@@ -985,12 +1020,37 @@
     if (saved.unknown) remotePending = true;
     applyVaultSaveResult(result, submitted);
     vaultDocIds = submitted.docIds;
+    vaultAltHashes = {};
+    if (result?.structureKept) {
+      // The host kept titles or order the AI changed. Keep the old base and
+      // reload from the folder (reloadFromVault adopts them)
+      remotePending = true;
+    } else {
+      vaultStructure = NT.vaultSync.structureFromSummaries(result?.documents, new Set(submitted.tabs.keys()));
+    }
     vaultDirty = false;
+    saveHostReason = "";
+    notifiedHostReason = "";
     vaultRetryAttempt = 0;
     clearTimeout(vaultRetryTimer);
     vaultRetryTimer = null;
     updateVaultStatus("vault");
     runInBackground(mirrorToBrowser(false), "editor.mirror");
+  }
+
+  // Hashes of the submitted content of tabs changed since the last sync
+  async function rememberSubmittedHashes(submitted) {
+    try {
+      const additions = {};
+      for (const [tabId, sent] of submitted.tabs) {
+        const hash = await NT.vaultSync.hashContent(sent.content);
+        if (hash !== submitted.hashes[tabId]) additions[tabId] = hash;
+      }
+      vaultAltHashes = NT.vaultSync.addAltHashes(vaultAltHashes, additions);
+    } catch (error) {
+      // Without them a retry may report a conflict copy, but nothing is lost
+      NT.reportError(error, { boundary: "editor.altHashes", level: "debug" });
+    }
   }
 
   async function saveToBrowser() {
@@ -999,21 +1059,46 @@
     if (!result.ok) throw result.error;
   }
 
+  // Host codes that retrying cannot fix: wait for the next edit instead of retrying
+  const NON_RETRYABLE_HOST_CODES = ["TOO_LARGE", "INVALID_ARGUMENT"];
+
+  // User-facing reason for an error reply from the host (the host is connected)
+  function describeHostSaveError(error) {
+    if (error.hostCode === "TOO_LARGE") {
+      // The host message is like "タブが大きすぎます: <tabId>"
+      const tabId = /:\s*(\S+)\s*$/.exec(error.message || "")?.[1];
+      const found = tabId ? findTabById(tabId) : null;
+      if (found) return t("save.tabTooLarge", { title: found.tab.title || found.doc.title });
+      return t("save.totalTooLarge");
+    }
+    return t("save.hostRefused", { message: error.message || error.hostCode });
+  }
+
   // Returns true if an unsynced copy could be kept after a save failure (the caller then stops)
   async function keepUnsyncedCopy(error, snapshotRevision) {
     if (!vaultMode) return false;
-    updateVaultStatus("error");
+    // The host answered with an error: it is connected, so do not say the folder is unreachable
+    const hostAnswered = Boolean(error?.hostCode) && vaultClient?.isAvailable?.();
+    updateVaultStatus(hostAnswered ? "vault" : "error");
     // The folder write failed. If the browser copy succeeds nothing is lost, so
     // retry as "unsynced" (reconnectVault sends it once connected)
     try {
       await mirrorToBrowser(true);
-      NT.reportError(error, { boundary: "editor.save", level: "debug" });
+      NT.reportError(error, { boundary: "editor.save", level: hostAnswered ? "warn" : "debug" });
       savedRevision = snapshotRevision;
       vaultDirty = true;
       lastSaveError = null;
       saveRetryPaused = false;
+      if (hostAnswered) {
+        saveHostReason = describeHostSaveError(error);
+        // Once per distinct reason, not on every retry
+        if (saveHostReason !== notifiedHostReason) {
+          notifiedHostReason = saveHostReason;
+          showSnackbar(saveHostReason, "", null, 12000);
+        }
+      }
       setSaveStatus(revision === savedRevision ? "unsynced" : "pending");
-      scheduleVaultRetry();
+      if (!(hostAnswered && NON_RETRYABLE_HOST_CODES.includes(error.hostCode))) scheduleVaultRetry();
       return true;
     } catch (mirrorError) {
       NT.reportError(mirrorError, { boundary: "editor.mirror", level: "warn" });
@@ -1102,6 +1187,7 @@
     } else if (vaultReachableAtStart) {
       runInBackground(mirrorToBrowser(false), "editor.mirror");
     }
+    if (vaultReachableAtStart) runInBackground(imageZones.syncPendingImages(), "editor.images");
     if (!vaultReachableAtStart) scheduleVaultRetry();
   }
 
@@ -2884,6 +2970,30 @@
     els.lockReload.focus();
   }
 
+  // Another instance took the lock (this one did not answer in time, or a flush was slow)
+  async function handleLockLost() {
+    if (readOnlyMode) return;
+    const unsaved = stateLoaded && loadError === null && (revision !== savedRevision || vaultDirty);
+    if (unsaved && vaultMode) {
+      // One last save to the folder before going read-only. The host's conflict check
+      // makes it safe: anything that clashes becomes a conflict copy. saveNow waits for
+      // an in-flight save and must run before enterReadOnly sets saveBlocked
+      try {
+        await saveNow();
+      } catch (error) {
+        NT.reportError(error, { boundary: "editor.save", level: "warn" });
+      }
+    }
+    // Re-check: saveNow may have kept only a browser copy
+    const stillUnsaved = unsaved && (!vaultMode || revision !== savedRevision || vaultDirty);
+    enterReadOnly();
+    if (stillUnsaved && !vaultMode) {
+      // A late write to the browser copy could overwrite the new owner's edits, so offer an export instead
+      els.lockUnsaved.hidden = false;
+      els.lockExport.hidden = false;
+    }
+  }
+
   async function releaseForNewerInstance() {
     // Saving before loading (empty state) could erase saved content
     if (stateLoaded && loadError === null) {
@@ -2896,6 +3006,7 @@
 
   function bindLockUi() {
     els.lockReload.addEventListener("click", () => location.reload());
+    els.lockExport.addEventListener("click", exportActiveTab);
     // Do not let Esc close it (closing would leave editing possible while read-only)
     els.lockDialog.addEventListener("cancel", (event) => event.preventDefault());
     els.openInTab.addEventListener("click", () => {
@@ -2931,7 +3042,7 @@
     if (lockApi?.create) {
       editorLock = lockApi.create({
         onRelease: releaseForNewerInstance,
-        onLost: enterReadOnly,
+        onLost: handleLockLost,
       });
       await editorLock.acquire();
     }

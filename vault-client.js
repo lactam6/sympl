@@ -303,6 +303,12 @@
     return helloPromise;
   }
 
+  // True when the host replied with an application error (not "host unavailable" / timeout)
+  function hostAnswered(result) {
+    const code = String(result?.error?.code || "");
+    return result?.ok === false && Boolean(result.error) && code !== "HOST_UNAVAILABLE" && code !== "TIMEOUT" && code !== "HOST_TIMEOUT";
+  }
+
   function markUnavailable() {
     available = false;
     emitStatus();
@@ -312,7 +318,8 @@
     try {
       const result = await request("load", {}, 20000);
       if (!result?.ok) {
-        markUnavailable();
+        // An error reply means the host answered, so it is still reachable
+        if (!hostAnswered(result)) markUnavailable();
         return E.err(responseError(result, t("vault.cannotLoad")));
       }
       available = true;
@@ -324,15 +331,24 @@
     }
   }
 
-  async function save(state, baseHashes, baseDocIds) {
+  // extra (optional): { baseStructure, altHashes }, see the host's save
+  async function save(state, baseHashes, baseDocIds, extra = {}) {
     try {
+      const message = { state, baseHashes, baseDocIds };
+      if (extra?.baseStructure) message.baseStructure = extra.baseStructure;
+      if (extra?.altHashes && Object.keys(extra.altHashes).length > 0) {
+        message.altHashes = extra.altHashes;
+      }
       const result = await request(
         "save",
-        { state, baseHashes, baseDocIds },
+        message,
         30000
       );
       if (!result?.ok) {
-        markUnavailable();
+        // An error reply (TOO_LARGE, INVALID_ARGUMENT, ...) means the host answered:
+        // keep it available so the editor can tell the real reason. Transport
+        // failures throw above and are handled by failure()
+        if (!hostAnswered(result)) markUnavailable();
         return E.err(responseError(result, t("vault.cannotSave")));
       }
       available = true;

@@ -13,6 +13,10 @@ const {
   savedHashes,
   submittedSnapshot,
   applySaveResult,
+  structureFromState,
+  structureFromSummaries,
+  hashContent,
+  addAltHashes,
 } = require("../../lib/vault-sync.js");
 
 const notes = (...titles) => ({
@@ -59,6 +63,8 @@ test("the record is written and read back", async () => {
     docIds: ["d"],
     unsynced: true,
     at: 42,
+    structure: null,
+    altHashes: {},
   });
 });
 
@@ -70,7 +76,7 @@ test("a missing or broken record reads as null", async () => {
 
 test("with the folder reachable, its notes are opened", () => {
   const plan = planStartup({ vault: vault(notes("folder")), mirror: notes("copy"), record: record() });
-  assert.deepEqual(plan, { use: "vault", hashes: { "tab-1": "h-folder" }, docIds: ["doc-0"], dirty: false });
+  assert.deepEqual(plan, { use: "vault", hashes: { "tab-1": "h-folder" }, docIds: ["doc-0"], structure: { docs: { "doc-0": { title: "folder", tabIds: [] } }, tabs: {} }, altHashes: {}, dirty: false });
 });
 
 test("edits the folder lacks are opened and sent against the last known base", () => {
@@ -79,16 +85,16 @@ test("edits the folder lacks are opened and sent against the last known base", (
     mirror: notes("copy"),
     record: record({ unsynced: true }),
   });
-  assert.deepEqual(plan, { use: "mirror", hashes: { "tab-1": "h-base" }, docIds: ["doc-0"], dirty: true });
+  assert.deepEqual(plan, { use: "mirror", hashes: { "tab-1": "h-base" }, docIds: ["doc-0"], structure: null, altHashes: {}, dirty: true });
 });
 
-test("unsynced edits of another folder are not sent to this one", () => {
+test("unsynced edits meant for another folder are sent to this one without a base", () => {
   const plan = planStartup({
     vault: vault(notes("folder"), { root: "/other" }),
     mirror: notes("copy"),
     record: record({ unsynced: true }),
   });
-  assert.equal(plan.use, "vault");
+  assert.deepEqual(plan, { use: "mirror", hashes: {}, docIds: [], structure: null, altHashes: {}, dirty: true });
 });
 
 test("the first connection moves the browser's notes into an empty folder", () => {
@@ -96,8 +102,8 @@ test("the first connection moves the browser's notes into an empty folder", () =
   assert.equal(planStartup({ vault: vault(notes()), mirror: notes(), record: null }).use, "vault");
 });
 
-test("an emptied folder that was used before is not refilled from the browser", () => {
-  assert.equal(planStartup({ vault: vault(notes()), mirror: notes("copy"), record: record() }).use, "vault");
+test("an empty folder is refilled from the browser even when it was used before (moved or renamed folder)", () => {
+  assert.equal(planStartup({ vault: vault(notes()), mirror: notes("copy"), record: record() }).use, "import");
 });
 
 test("with the folder unreachable, the copy is opened if the folder was used", () => {
@@ -105,6 +111,8 @@ test("with the folder unreachable, the copy is opened if the folder was used", (
     use: "mirror",
     hashes: { "tab-1": "h-base" },
     docIds: ["doc-0"],
+    structure: null,
+    altHashes: {},
     dirty: false,
   });
   assert.equal(planStartup({ vault: null, mirror: notes("copy"), record: record({ unsynced: true }) }).dirty, true);
@@ -356,4 +364,76 @@ test("keepLocalSelection uses the browser's open document and tabs when the fold
 
   // A document missing from the folder leaves the folder's value
   assert.equal(keepLocalSelection(state, { activeDocumentId: "doc-x", documents: [] }).activeDocumentId, "doc-b");
+});
+
+test("an unreadable record with notes in both places sends the browser copy without a base", () => {
+  const plan = planStartup({
+    vault: vault(notes("folder")),
+    mirror: notes("copy"),
+    record: null,
+    recordUnreadable: true,
+  });
+  assert.deepEqual(plan, { use: "mirror", hashes: {}, docIds: [], structure: null, altHashes: {}, dirty: true });
+});
+
+test("roots that differ only by a trailing slash are the same folder", () => {
+  const plan = planStartup({
+    vault: vault(notes("folder"), { root: "/a/" }),
+    mirror: notes("copy"),
+    record: record({ root: "/a", unsynced: true }),
+  });
+  assert.deepEqual(plan, { use: "mirror", hashes: { "tab-1": "h-base" }, docIds: ["doc-0"], structure: null, altHashes: {}, dirty: true });
+});
+
+test("structureFromState and structureFromSummaries give the titles and tab order", () => {
+  const state = {
+    documents: [{ id: "d1", title: "Doc", tabs: [{ id: "t1", title: "A", content: "x" }, { id: "t2", title: "B" }] }],
+  };
+  const expected = { docs: { d1: { title: "Doc", tabIds: ["t1", "t2"] } }, tabs: { t1: { title: "A" }, t2: { title: "B" } } };
+  assert.deepEqual(structureFromState(state), expected);
+  assert.deepEqual(structureFromSummaries(state.documents), expected);
+  assert.deepEqual(structureFromSummaries(undefined), { docs: {}, tabs: {} });
+});
+
+test("the record keeps structure and altHashes, and loosely validates them", async () => {
+  const storage = memoryStorage();
+  const structure = { docs: { d: { title: "T", tabIds: ["a"] } }, tabs: { a: { title: "A" } } };
+  await writeRecord(storage, { root: "/n", hashes: {}, docIds: [], unsynced: false, structure, altHashes: { a: ["h1", "h2", "h3", "h4"] } });
+  const read = (await readRecord(storage)).value;
+  assert.deepEqual(read.structure, structure);
+  assert.deepEqual(read.altHashes, { a: ["h2", "h3", "h4"] });
+  assert.equal(normalizeRecordFor({ root: "/n", structure: "bad", altHashes: 5 }).structure, null);
+  assert.deepEqual(normalizeRecordFor({ root: "/n", structure: "bad", altHashes: 5 }).altHashes, {});
+});
+
+function normalizeRecordFor(value) {
+  return require("../../lib/vault-sync.js").normalizeRecord(value);
+}
+
+test("planStartup gives the structure and altHashes of the record, or of the folder", () => {
+  const structure = { docs: {}, tabs: {} };
+  const alt = { "tab-1": ["h"] };
+  const mirrorPlan = planStartup({ vault: null, mirror: notes("copy"), record: record({ structure, altHashes: alt }) });
+  assert.deepEqual(mirrorPlan.structure, structure);
+  assert.deepEqual(mirrorPlan.altHashes, alt);
+  const dropped = planStartup({
+    vault: vault(notes("folder"), { root: "/other" }),
+    mirror: notes("copy"),
+    record: record({ unsynced: true, structure, altHashes: alt }),
+  });
+  assert.equal(dropped.structure, null);
+  assert.deepEqual(dropped.altHashes, {});
+});
+
+test("addAltHashes keeps the last 3 distinct hashes per tab", () => {
+  let alt = {};
+  for (const h of ["a", "b", "c", "d", "c"]) alt = addAltHashes(alt, { t: h });
+  assert.deepEqual(alt, { t: ["b", "d", "c"] });
+});
+
+test("hashContent matches node:crypto's sha256 of the UTF-8 content", async () => {
+  const crypto = require("node:crypto");
+  for (const text of ["", "a: 1\n", "日本語 ✓\n"]) {
+    assert.equal(await hashContent(text), "sha256:" + crypto.createHash("sha256").update(text, "utf8").digest("hex"));
+  }
 });
