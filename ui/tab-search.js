@@ -24,11 +24,13 @@
  * A jump made while the panel is open puts the match line right below the
  * panel, and it stays there when the panel closes.
  *
- * The list scrolls through every match of the tab, but rows are built in
- * batches (logic.RESULT_BATCH): the first batch when the list is drawn, the
- * next when the scroll nears the end, and up to a row whenever it is chosen.
- * A one-letter query can match thousands of times; building them all on each
- * keystroke would stall typing.
+ * The list scrolls through every match of the tab, but only the rows in and
+ * near view exist (a virtual list): a one-letter query can match thousands of
+ * times. Each row's height follows from how many preview lines it shows
+ * (1 to 3), measured once per drawn list, so the list has its full height and
+ * any row's place is known without building the rows before it. Rows are
+ * positioned absolutely at those places. The chosen row and the focused one
+ * are kept while they are out of view, so focus and the frame stay on them.
  *
  * NT.tabSearch.create(deps) returns { setOpen, refresh, renderHighlights,
  * attachEditor, bindEvents, handleFindShortcut }.
@@ -204,14 +206,13 @@
         if (!switchingTabs) trackResultFrame(null);
         els.tabSearchResults.replaceChildren();
         els.tabSearchResults.scrollTo({ top: 0, behavior: "instant" });
-        tabSearchRenderedResults = { snapshot: tabSearchSnapshot, tabIndex, group, end: group.start };
-        renderResultsUpTo(group.start + logic.RESULT_BATCH - 1);
+        tabSearchRenderedResults = layoutResults(group, tabIndex);
       }
-      // The chosen match may lie past the rows built so far
-      if (tabSearchIndex >= group.start && tabSearchIndex < group.end) renderResultsUpTo(tabSearchIndex);
+      renderVisibleResults();
 
       let currentResult = null;
-      for (const button of els.tabSearchResults.querySelectorAll("button")) {
+      for (const row of tabSearchRenderedResults.rows.values()) {
+        const button = row.firstChild;
         button.disabled = !deps.getEditor();
         if (Number(button.dataset.resultIndex) === tabSearchIndex) {
           button.setAttribute("aria-current", "true");
@@ -224,30 +225,100 @@
       trackResultFrame(document.activeElement === els.tabSearchInput ? null : currentResult);
     }
 
-    // Build result rows up to index (inclusive) within the shown tab of results.
-    // Rows already built stay; new ones are appended in order
-    function renderResultsUpTo(index) {
-      const rendered = tabSearchRenderedResults;
-      if (!rendered) return;
-      const end = Math.min(rendered.group.end, index + 1);
-      if (end <= rendered.end) return;
-      const fragment = document.createDocumentFragment();
-      for (let i = rendered.end; i < end; i++) {
-        const row = buildTabSearchResult(tabSearchMatches[i], i);
-        row.firstChild.disabled = !deps.getEditor();
-        fragment.append(row);
+    // Where every row of the shown tab of results goes. Rows of the same number
+    // of preview lines have the same height, so one row of each kind is measured
+    function layoutResults(group, tabIndex) {
+      const list = els.tabSearchResults;
+      const style = getComputedStyle(list);
+      const gap = parseFloat(style.rowGap) || 0;
+      const count = group.end - group.start;
+      const heights = new Map();
+      const tops = new Float64Array(count + 1);
+      for (let k = 0; k < count; k++) {
+        const match = tabSearchMatches[group.start + k];
+        const lines = previewLineCount(match);
+        if (!heights.has(lines)) {
+          const sample = buildTabSearchResult(match, group.start + k);
+          list.append(sample);
+          heights.set(lines, sample.offsetHeight);
+          sample.remove();
+        }
+        tops[k + 1] = tops[k] + heights.get(lines) + gap;
       }
-      els.tabSearchResults.append(fragment);
-      rendered.end = end;
+      const spacer = document.createElement("li");
+      spacer.className = "tab-search-results-spacer";
+      spacer.setAttribute("aria-hidden", "true");
+      spacer.style.height = `${Math.max(0, tops[count] - gap)}px`;
+      list.append(spacer);
+      return {
+        snapshot: tabSearchSnapshot,
+        tabIndex,
+        group,
+        tops,
+        padding: parseFloat(style.paddingTop) || 0,
+        rows: new Map(),
+      };
     }
 
-    // Near the end of the built rows, build the next batch
-    function renderMoreResults() {
+    // Build the rows in view and a screen above and below, plus the chosen and
+    // the focused row; remove the rest
+    function renderVisibleResults() {
       const rendered = tabSearchRenderedResults;
+      if (!rendered) return;
       const list = els.tabSearchResults;
-      if (!rendered || rendered.end >= rendered.group.end) return;
-      if (list.scrollTop + list.clientHeight * 2 < list.scrollHeight) return;
-      renderResultsUpTo(rendered.end + logic.RESULT_BATCH - 1);
+      const { group, tops, rows } = rendered;
+      const view = list.clientHeight;
+      const top = list.scrollTop - rendered.padding;
+      const first = Math.max(0, rowAt(tops, top - view));
+      const last = Math.min(group.end - group.start - 1, rowAt(tops, top + view * 2));
+      const keep = new Set();
+      for (let k = first; k <= last; k++) keep.add(group.start + k);
+      if (tabSearchIndex >= group.start && tabSearchIndex < group.end) keep.add(tabSearchIndex);
+      const focused = list.contains(document.activeElement)
+        ? Number(document.activeElement.dataset?.resultIndex)
+        : NaN;
+      if (rows.has(focused)) keep.add(focused);
+
+      for (const [index, row] of rows) {
+        if (keep.has(index)) continue;
+        row.remove();
+        rows.delete(index);
+      }
+      const added = [...keep].filter((index) => !rows.has(index)).sort((a, b) => a - b);
+      if (!added.length) return;
+      // Insert in list order (rows are not moved, so a focused row keeps focus)
+      const built = [...rows.keys()].sort((a, b) => a - b);
+      let next = 0;
+      const total = String(group.end - group.start);
+      for (const index of added) {
+        while (next < built.length && built[next] < index) next++;
+        const row = buildTabSearchResult(tabSearchMatches[index], index);
+        const k = index - group.start;
+        row.style.top = `${rendered.padding + tops[k]}px`;
+        row.setAttribute("aria-setsize", total);
+        row.setAttribute("aria-posinset", String(k + 1));
+        row.firstChild.disabled = !deps.getEditor();
+        if (index === tabSearchIndex) row.firstChild.setAttribute("aria-current", "true");
+        list.insertBefore(row, next < built.length ? rows.get(built[next]) : list.lastChild);
+        rows.set(index, row);
+      }
+    }
+
+    // The row (0-based within the tab of results) at height y, clamped to the rows
+    function rowAt(tops, y) {
+      let low = 0;
+      let high = tops.length - 2;
+      while (low < high) {
+        const middle = (low + high + 1) >> 1;
+        if (tops[middle] <= y) low = middle;
+        else high = middle - 1;
+      }
+      return low;
+    }
+
+    // How many lines the row's preview shows: the match line and up to one on each side
+    function previewLineCount(match) {
+      return Math.min(match.tab.lines.length, match.line + 1) - Math.max(0, match.line - 2);
     }
 
     function trackResultFrame(button) {
@@ -265,28 +336,36 @@
       resultFrameResize.observe(results);
     }
 
+    // The positioned box of a result: its row in the list
+    function resultBox(button) {
+      return button.parentElement;
+    }
+
     function updateResultFrame() {
       if (!resultScrollFrame && framedResult?.offsetHeight) {
-        const top = framedResult.offsetTop - els.tabSearchResults.scrollTop;
-        setResultFrameGeometry(top, framedResult.offsetHeight);
+        const box = resultBox(framedResult);
+        const top = box.offsetTop - els.tabSearchResults.scrollTop;
+        setResultFrameGeometry(top, box.offsetHeight);
       }
     }
 
     function setResultFrameGeometry(top, height) {
       const frame = els.tabSearchResultPane.style;
+      const box = resultBox(framedResult);
       frame.setProperty("--result-frame-top", `${top}px`);
       frame.setProperty("--result-frame-height", `${height}px`);
-      frame.setProperty("--result-frame-left", `${framedResult.offsetLeft}px`);
-      frame.setProperty("--result-frame-width", `${framedResult.offsetWidth}px`);
+      frame.setProperty("--result-frame-left", `${box.offsetLeft}px`);
+      frame.setProperty("--result-frame-width", `${box.offsetWidth}px`);
     }
 
     function moveResultFrame(animate) {
       if (!framedResult?.offsetHeight) return;
       const results = els.tabSearchResults;
+      const box = resultBox(framedResult);
       const style = getComputedStyle(els.tabSearchResultPane);
       const duration = parseFloat(style.getPropertyValue("--md-sys-motion-duration-short4"));
-      const top = framedResult.offsetTop;
-      const height = framedResult.offsetHeight;
+      const top = box.offsetTop;
+      const height = box.offsetHeight;
       const viewportHeight = results.clientHeight;
       const center = top + (height - viewportHeight) / 2;
       const targetScroll = Math.max(0, Math.min(center, results.scrollHeight - viewportHeight));
@@ -311,7 +390,7 @@
         const time = Math.max(0, Math.min(1, (now - start) / duration));
         update(1 - (1 - time) ** 3);
         resultScrollFrame = time < 1 ? requestAnimationFrame(tick) : undefined;
-        if (time === 1 && (framedResult.offsetTop !== top || framedResult.offsetHeight !== height ||
+        if (time === 1 && (box.offsetTop !== top || box.offsetHeight !== height ||
             results.clientHeight !== viewportHeight)) {
           updateResultFrame();
         }
@@ -725,8 +804,8 @@
       els.tabSearchResults.addEventListener("wheel", stopResultScroll, { passive: true });
       els.tabSearchResults.addEventListener("pointerdown", stopResultScroll);
       els.tabSearchResults.addEventListener("scroll", () => {
+        renderVisibleResults();
         updateResultFrame();
-        renderMoreResults();
       }, { passive: true });
       els.tabSearch.addEventListener("keydown", (event) => {
         if (deps.isImeKey(event)) return;
