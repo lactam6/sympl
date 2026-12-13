@@ -6,8 +6,9 @@
   const YAML_LANGUAGE_ID = "yaml-notes";
   const RAIL_PREF_KEY = "yamlNotes.railCollapsed";
   const DRAWER_PREF_KEY = "yamlNotes.drawerOpen";
-  // Time from the last edit until saving. Kept long so Vault sync and typing do not collide
-  const SAVE_DELAY = 10000;
+  // Time from the last edit until saving. Short so other devices (the iOS app) see an edit soon.
+  // Typing is not overwritten by sync: reloads from the Vault wait while an edit is unsaved
+  const SAVE_DELAY = 2000;
   const VALIDATION_DELAY = 320;
   const { t } = NT.i18n;
   const notesStore = NT.notesStore;
