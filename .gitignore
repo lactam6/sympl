@@ -1,3 +1,6 @@
 *.zip
 .DS_Store
 node_modules/
+
+# The iOS app has its own repository.
+ios/

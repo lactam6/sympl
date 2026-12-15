@@ -565,6 +565,8 @@ button {
   min-height: var(--space-9);
 }
 
+/* The list clips at its scroll edges, so draw the focus outline inside the rows */
+.doc-item-heading > button:focus-visible,
 .doc-tab-row:focus-visible,
 .doc-tab-menu:focus-visible {
   outline-offset: var(--md-sys-state-focus-indicator-inner-offset);
@@ -1635,6 +1637,11 @@ body.tab-dragging * {
   color: white;
   cursor: nwse-resize;
   touch-action: none;
+}
+
+/* The handle is a corner grip, not a button to show as selected: no focus outline */
+.note-image-resize:focus-visible {
+  outline: none;
 }
 
 .note-image-resize .icon {

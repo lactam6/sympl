@@ -28,7 +28,7 @@
   --nt-color-status-error: #b3261e;
   --nt-color-search-match: #ffe7a8;
   --nt-color-search-on-match: #332100;
-  --nt-color-search-current: #ffc653;
+  --nt-color-search-current: #ffb52e;
   --nt-color-search-on-current: #332100;
   --nt-color-search-ring: #865100;
   --md-sys-color-on-error: #ffffff;  /* L*100 */
@@ -235,7 +235,7 @@
     --nt-color-status-error: #ffb4ab;
     --nt-color-search-match: #6b4f1b;
     --nt-color-search-on-match: #fff3cd;
-    --nt-color-search-current: #ffd377;
+    --nt-color-search-current: #ffc653;
     --nt-color-search-ring: #ffdf99;
     --md-sys-color-on-error: #313131;  /* L*20 */
     --md-sys-color-error-container: #474747;  /* L*30 */
